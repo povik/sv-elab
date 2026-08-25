@@ -128,6 +128,8 @@ template <typename T> IdString lookup_id(T *, std::string_view name)
 // only used for Yosys lowering
 struct Case;
 
+using SyncAction = decltype(RTLIL::CaseRule::actions)::value_type;
+
 #else // SLANG_NO_YOSYS
 
 // Used for failed internal invariants
