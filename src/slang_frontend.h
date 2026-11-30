@@ -985,7 +985,8 @@ struct ValuePattern
 };
 
 // slang_frontend.cc
-ir::Net matches_pattern(NetlistContext &builder, const ValuePattern &pattern, ir::Value &value);
+ir::Net matches_pattern(NetlistContext &builder, const ValuePattern &pattern, const ir::Value &value,
+		ast::BinaryOperator op = ast::BinaryOperator::Equality);
 ir::Value inside_comparison(EvalContext &eval, ir::Value left, const ast::Expression &expr);
 extern std::string hierpath_relative_to(const ast::Scope *relative_to, const ast::Scope *scope);
 std::string format_src(const slang::SourceManager *sm, slang::SourceRange source_range);

@@ -459,7 +459,8 @@ ir::Value ValuePattern::to_value() const
 	return v;
 }
 
-ir::Net matches_pattern(NetlistContext &netlist, const ValuePattern &pattern, ir::Value &value)
+ir::Net matches_pattern(NetlistContext &netlist, const ValuePattern &pattern, const ir::Value &value,
+		ast::BinaryOperator op)
 {
 	ir::Value sig, filtered_pat;
 	sig.reserve(value.width());
@@ -470,7 +471,7 @@ ir::Net matches_pattern(NetlistContext &netlist, const ValuePattern &pattern, ir
 		sig.append(value[i]);
 		filtered_pat.append(pattern.bits[i].net);
 	}
-	return sig.empty() ? Trit::S1 : netlist.Eq(sig, filtered_pat);	
+	return sig.empty() ? ir::Net(Trit::S1) : netlist.Biop(op, sig, filtered_pat, false, false, 1).as_net();
 }
 
 // TODO: revisit against the spec

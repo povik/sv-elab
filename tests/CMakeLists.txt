@@ -51,6 +51,7 @@ set(ALL_TESTS
     various/huge_reg.ys
     various/ignore_asserts.ys
     various/init.ys
+    various/initial_case.ys
     various/intf_array_naming.ys
     various/intf_w_hierarchy.ys
     various/issue142.ys

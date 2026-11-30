@@ -793,6 +793,74 @@ public:
 		context.descend_into_empty_case();
 	}
 
+	std::vector<ValuePattern> eval_case_item(const ast::CaseStatement &stmt,
+			const ast::CaseStatement::ItemGroup &item, const ir::Value &dispatch, bool match_x,
+			bool match_z)
+	{
+		std::vector<ValuePattern> compares;
+		for (auto expr : item.expressions) {
+			assert_invariant(expr);
+
+			if (stmt.condition == ast::CaseStatementCondition::Inside) {
+				require(stmt, stmt.expr.type->isIntegral());
+				compares.push_back(inside_comparison(eval, dispatch, *expr));
+				continue;
+			}
+
+			if (match_z || match_x) {
+				auto const_result = expr->eval(eval.const_);
+				if (const_result && const_result.isInteger()) {
+					auto pat = svint_to_pattern(netlist, const_result.integer(), match_x, match_z,
+							expr->sourceRange.start());
+					assert_invariant(pat.size() == dispatch.size());
+					compares.push_back(std::move(pat));
+					continue;
+				}
+			}
+
+			ValuePattern compare = eval(*expr);
+			if (match_x) {
+				for (auto &bit : compare.bits) {
+					if (bit == PatternBit(Trit::Sx)) {
+						bit = PatternBit::wildcard();
+					}
+				}
+			}
+			assert_invariant(compare.size() == dispatch.size());
+			compares.push_back(compare);
+		}
+		require(stmt, !compares.empty());
+		return compares;
+	}
+
+	void handle_initial_case(const ast::CaseStatement &stmt, const ir::Value &dispatch,
+			const ir::Value &signal, bool match_x, bool match_z)
+	{
+		for (auto &item : stmt.items) {
+			for (auto &pattern : eval_case_item(stmt, item, dispatch, match_x, match_z)) {
+				for (uint64_t i = 0; i < pattern.size(); i++) {
+					if (match_x && signal[i] == Trit::Sx)
+						pattern.bits[i] = PatternBit::wildcard();
+				}
+
+				ir::Net match = matches_pattern(
+						netlist, pattern, signal, ast::BinaryOperator::CaseEquality);
+				if (!is_net_const(match)) {
+					netlist.add_diag(
+							diag::ErrorNonconstantInitialEval, stmt.expr.sourceRange.start());
+					return;
+				}
+				if (match == Trit::S1) {
+					item.stmt->visit(*this);
+					return;
+				}
+			}
+		}
+
+		if (stmt.defaultCase)
+			stmt.defaultCase->visit(*this);
+	}
+
 	void handle(const ast::CaseStatement &stmt)
 	{
 		bool match_x, match_z;
@@ -807,10 +875,16 @@ public:
 		}
 
 		ir::Value dispatch = eval(stmt.expr);
-		SwitchHelper b(context,
-				stmt.condition == ast::CaseStatementCondition::Inside ? ir::Net(Trit::S1)
-																	  : dispatch,
-				&stmt);
+		ir::Value signal = stmt.condition == ast::CaseStatementCondition::Inside
+								   ? ir::Net(Trit::S1)
+								   : dispatch;
+
+		if (context.timing.kind == ProcessTiming::Initial) {
+			handle_initial_case(stmt, dispatch, signal, match_x, match_z);
+			return;
+		}
+
+		SwitchHelper b(context, signal, &stmt);
 
 		bool full_case = false, parallel_case = false;
 		switch (stmt.check) {
@@ -820,40 +894,8 @@ public:
 		case ast::UniquePriorityCheck::None:     break;
 		}
 
-		for (auto item : stmt.items) {
-			std::vector<ValuePattern> compares;
-			for (auto expr : item.expressions) {
-				assert_invariant(expr);
-
-				if (stmt.condition == ast::CaseStatementCondition::Inside) {
-					require(stmt, stmt.expr.type->isIntegral());
-					compares.push_back(inside_comparison(eval, dispatch, *expr));
-					continue;
-				}
-
-				if (match_z || match_x) {
-					auto const_result = expr->eval(eval.const_);
-					if (const_result && const_result.isInteger()) {
-						auto pat = svint_to_pattern(netlist, const_result.integer(), match_x,
-								match_z, expr->sourceRange.start());
-						assert_invariant(pat.size() == dispatch.size());
-						compares.push_back(std::move(pat));
-						continue;
-					}
-				}
-
-				ValuePattern compare = eval(*expr);
-				if (match_x) {
-					for (auto &bit : compare.bits) {
-						if (bit == PatternBit(Trit::Sx)) {
-							bit = PatternBit::wildcard();
-						}
-					}
-				}
-				assert_invariant(compare.size() == dispatch.size());
-				compares.push_back(compare);
-			}
-			require(stmt, !compares.empty());
+		for (auto &item : stmt.items) {
+			auto compares = eval_case_item(stmt, item, dispatch, match_x, match_z);
 			b.branch(compares, [&]() { item.stmt->visit(*this); }, item.stmt);
 		}
 

@@ -1,0 +1,135 @@
+read_slang <<EOF
+module top();
+	localparam PASS = 1;
+	localparam FAIL = 0;
+
+	reg skips_default;
+	reg takes_default;
+	reg skips_multiple_values;
+	reg takes_first_match;
+	reg casez_wildcard;
+	reg casex_wildcard;
+	reg casex_x_dispatch;
+	reg x_item;
+	reg inside_range;
+
+	integer zero;
+	reg [1:0] undef;
+
+	initial begin
+		zero = 0;
+
+		case (zero)
+			0: skips_default = PASS;
+			default: skips_default = FAIL;
+		endcase
+
+		case (zero)
+			1: takes_default = FAIL;
+			default: takes_default = PASS;
+		endcase
+
+		skips_multiple_values = PASS;
+		case (zero)
+			1, 2: skips_multiple_values = FAIL;
+		endcase
+
+		case (zero)
+			0: takes_first_match = PASS;
+			0: takes_first_match = FAIL;
+		endcase
+
+		casez (zero[1:0])
+			2'b1?: casez_wildcard = FAIL;
+			2'b?0: casez_wildcard = PASS;
+			default: casez_wildcard = FAIL;
+		endcase
+
+		casex (zero[1:0])
+			2'b1x: casex_wildcard = FAIL;
+			2'bx0: casex_wildcard = PASS;
+			default: casex_wildcard = FAIL;
+		endcase
+
+		casex (undef)
+			2'b10: casex_x_dispatch = PASS;
+			default: casex_x_dispatch = FAIL;
+		endcase
+
+		case (undef)
+			2'b00: x_item = FAIL;
+			2'bxx: x_item = PASS;
+			default: x_item = FAIL;
+		endcase
+
+		case (zero) inside
+			[1:2]: inside_range = FAIL;
+			[0:3]: inside_range = PASS;
+			default: inside_range = FAIL;
+		endcase
+	end
+
+	always_comb begin
+		assert (skips_default === PASS);
+		assert (takes_default === PASS);
+		assert (skips_multiple_values === PASS);
+		assert (takes_first_match === PASS);
+		assert (casez_wildcard === PASS);
+		assert (casex_wildcard === PASS);
+		assert (casex_x_dispatch === PASS);
+		assert (x_item === PASS);
+		assert (inside_range === PASS);
+	end
+endmodule
+EOF
+proc
+chformal -lower
+select -assert-count 9 t:$assert
+sat -verify -enable_undef -prove-asserts
+
+design -reset
+read_slang <<EOF
+module top();
+	reg [3:0] count;
+
+	initial begin
+		count = 0;
+		for (int i = 0; i < 4; i++) begin
+			case (i)
+				0: continue;
+				2: break;
+				default: count = count + 1;
+			endcase
+		end
+	end
+
+	always_comb
+		assert (count === 1);
+endmodule
+EOF
+proc
+chformal -lower
+select -assert-count 1 t:$assert
+sat -verify -enable_undef -prove-asserts
+
+design -reset
+read_slang <<EOF
+module top(input [1:0] addr);
+	reg [3:0] mem [0:3];
+
+	initial
+		for (int i = 0; i < 4; i++)
+			case (i)
+				0: mem[i] = 1;
+				default: mem[i] = 7;
+			endcase
+
+	always_comb
+		assert (mem[addr] === (addr == 0 ? 1 : 7));
+endmodule
+EOF
+proc
+chformal -lower
+select -assert-count 1 t:$assert
+memory
+sat -verify -enable_undef -set-def addr -prove-asserts
