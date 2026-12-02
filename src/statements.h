@@ -490,12 +490,38 @@ struct SwitchHelper
 			if (bit.variable.kind != Variable::Static && !va.count(bit))
 				eos_variables.insert(bit.variable);
 
+		// A switch is total when it is declared full or one of its cases is the default
+		// (an `else`, a `default:`); then every path runs through one of `branch_updates`.
+		bool total = full_case;
+		for (auto &branch : branch_updates)
+			if (std::get<0>(branch)->compare.empty())
+				total = true;
+
+		// Bits that every path through a total switch leaves at the same defined
+		// constant: after the switch each IS that constant, so it is not read through
+		// a placeholder. A placeholder hides the constant from everything downstream,
+		// so a loop whose exit flag is set on every path never folds its condition and
+		// unrolls until the limit (see issue #157).
+		hashlib::pool<VariableBit> folded;
+
 		for (auto chunk : updated_anybranch.chunks()) {
 			if (chunk.variable.kind != Variable::Static && eos_variables.count(chunk.variable)) {
 				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
 					assert_invariant(!va.count(chunk[i]));
 
 				continue;
+			}
+
+			ir::Value w_default = vstate.evaluate(netlist, chunk);
+
+			if (total) {
+				ir::Value agreed = constant_on_every_path(chunk, w_default);
+				if (!agreed.empty()) {
+					for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+						folded.insert(chunk[i]);
+					vstate.set(chunk, agreed);
+					continue;
+				}
 			}
 
 			std::string name_suggestion;
@@ -506,7 +532,6 @@ struct SwitchHelper
 			if (sw->statement)
 				transfer_attrs(netlist, *sw->statement, guard);
 
-			ir::Value w_default = vstate.evaluate(netlist, chunk);
 			ir::Value w = netlist.add_placeholder_signal(chunk.bitwidth(), name_suggestion);
 			parent->aux_actions.push_back(RTLIL::SigSig(w, w_default));
 			vstate.set(chunk, w);
@@ -525,20 +550,51 @@ struct SwitchHelper
 					continue;
 				}
 
-				// get the wire (or some part of it) which we created up above
-				ir::Value target_w;
+				// get the wire (or some part of it) which we created up above; a folded
+				// bit has no wire, since its value is the constant every path agrees on
+				ir::Value target_w, target_source;
 				for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
+					if (folded.count(chunk[i]))
+						continue;
 					assert_invariant(va.count(chunk[i]));
 					target_w.append(va.at(chunk[i]));
+					target_source.append(source[done + i]);
 				}
 
-				rule->aux_actions.push_back(
-						RTLIL::SigSig(target_w, source.extract(done, (int)chunk.bitwidth())));
+				if (!target_w.empty())
+					rule->aux_actions.push_back(RTLIL::SigSig(target_w, target_source));
 				done += (int)chunk.bitwidth();
 			}
 		}
 
 		finished = true;
+	}
+
+private:
+	// The value of `chunk` that every branch leaves, when it is one fully defined
+	// constant; empty otherwise. A branch that does not assign a bit leaves the
+	// value it had before the switch (`before`).
+	ir::Value constant_on_every_path(const VariableChunk &chunk, const ir::Value &before) const
+	{
+		ir::Value agreed;
+		for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
+			std::optional<ir::Net> common;
+			for (auto &branch : branch_updates) {
+				auto &target = std::get<1>(branch);
+				auto &source = std::get<2>(branch);
+				auto lb = std::lower_bound(target.begin(), target.end(), chunk[i]);
+				ir::Net value = (lb != target.end() && *lb == chunk[i])
+										? source[lb - target.begin()]
+										: before[i];
+				if (!is_net_def(value) || (common && *common != value))
+					return {};
+				common = value;
+			}
+			if (!common)
+				return {};
+			agreed.append(*common);
+		}
+		return agreed;
 	}
 };
 
