@@ -154,6 +154,7 @@ DiagCode NoteAsynchronousBranchAssign(DiagSubsystem::Netlist, 1101);
 DiagCode NoteMissingAsynchronousAssign(DiagSubsystem::Netlist, 1102);
 DiagCode NoteSynchronousBranchAssign(DiagSubsystem::Netlist, 1103);
 DiagCode DualEdgeSetResetUnsupported(DiagSubsystem::Netlist, 1104);
+DiagCode NoteModuleNotDissolvedBecauseAttribute(DiagSubsystem::Netlist, 1105);
 
 DiagGroup unsynthesizable("unsynthesizable",
 		{IffUnsupported, GenericTimingUnsyn, BothEdgesUnsupported, ExpectingIfElseAload,
@@ -300,6 +301,8 @@ void setup_messages(slang::DiagnosticEngine &engine)
 	engine.setSeverity(NoteModuleNotDissolvedBecauseKeepHierarchy, DiagnosticSeverity::Note);
 	engine.setMessage(NoteModuleNotDissolvedBecauseInOut, "instance of module '{}' will not dissolve because the module has an inout port");
 	engine.setSeverity(NoteModuleNotDissolvedBecauseInOut, DiagnosticSeverity::Note);
+	engine.setMessage(NoteModuleNotDissolvedBecauseAttribute, "instance of module '{}' will not dissolve because of 'keep_hierarchy' attribute");
+	engine.setSeverity(NoteModuleNotDissolvedBecauseAttribute, DiagnosticSeverity::Note);
 
 	engine.setMessage(BlockingAssignmentAfterNonblocking, "blocking assignment to variable '{}' is not supported after previous non-blocking assignment");
 	engine.setSeverity(BlockingAssignmentAfterNonblocking, DiagnosticSeverity::Error);

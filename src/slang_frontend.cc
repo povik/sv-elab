@@ -3739,6 +3739,19 @@ bool NetlistContext::is_blackbox(const ast::DefinitionSymbol &sym, slang::Diagno
 	return false;
 }
 
+static const ast::AttributeSymbol *find_keep_hierarchy_attr(const ast::InstanceSymbol &sym)
+{
+	auto &compilation = sym.getParentScope()->getCompilation();
+	for (const ast::Symbol *holder : {static_cast<const ast::Symbol *>(&sym),
+			static_cast<const ast::Symbol *>(&sym.body.getDefinition())}) {
+		for (auto attr : compilation.getAttributes(*holder)) {
+			if (attr->name == "keep_hierarchy"sv)
+				return attr;
+		}
+	}
+	return nullptr;
+}
+
 bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diagnostic *why_not_dissolved)
 {
 	// blackboxes are never dissolved
@@ -3781,8 +3794,19 @@ bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diag
 		}
 	}
 
+	auto mode = settings.hierarchy_mode();
+	const ast::AttributeSymbol *keep_attr = nullptr;
+	if (sym.isModule()) {
+		if (auto attr = find_keep_hierarchy_attr(sym)) {
+			if (attr->getValue().isFalse())
+				return true;
+			keep_attr = attr;
+			mode = SynthesisSettings::ALL;
+		}
+	}
+
 	// the rest depends on the hierarchy mode
-	switch (settings.hierarchy_mode()) {
+	switch (mode) {
 	case SynthesisSettings::NONE:
 		return true;
 	case SynthesisSettings::BEST_EFFORT: {
@@ -3808,7 +3832,9 @@ bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diag
 		}
 	case SynthesisSettings::ALL:
 		if (why_not_dissolved) {
-			auto &note = why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseKeepHierarchy, sym.location);
+			auto &note = keep_attr
+				? why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseAttribute, keep_attr->location)
+				: why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseKeepHierarchy, sym.location);
 			note << sym.body.name;
 		}
 		return false;

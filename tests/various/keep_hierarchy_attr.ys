@@ -1,0 +1,196 @@
+log -header "Attribute on the module"
+log -push
+design -reset
+read_slang <<EOF
+(* keep_hierarchy *)
+module kept(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module plain(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module top(input wire a, output wire b, c, d);
+	kept k1(.a(a), .b(b));
+	kept k2(.a(a), .b(c));
+	plain p(.a(a), .b(d));
+endmodule
+EOF
+hierarchy -check -top top
+select -assert-count 2 top/t:kept*
+select -assert-none top/t:plain*
+select -assert-mod-count 2 A:keep_hierarchy
+flatten
+select -assert-count 2 top/t:kept*
+log -pop
+
+log -header "Attribute on the instance"
+log -push
+design -reset
+read_slang <<EOF
+module sub(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module top(input wire a, output wire b, c);
+	(* keep_hierarchy *) sub s1(.a(a), .b(b));
+	sub s2(.a(a), .b(c));
+endmodule
+EOF
+hierarchy -check -top top
+select -assert-count 1 top/t:sub*
+select -assert-count 1 top/t:sub* top/a:keep_hierarchy %i
+flatten
+select -assert-count 1 top/t:sub*
+log -pop
+
+log -header "Attribute set to zero"
+log -push
+design -reset
+read_slang <<EOF
+(* keep_hierarchy = 0 *)
+module sub(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module top(input wire a, output wire b);
+	sub s(.a(a), .b(b));
+endmodule
+EOF
+hierarchy -check -top top
+select -assert-none top/t:sub*
+log -pop
+
+log -header "Instance opting out of a marked module"
+log -push
+design -reset
+read_slang <<EOF
+(* keep_hierarchy *)
+module sub(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module top(input wire a, output wire b, c);
+	(* keep_hierarchy = 0 *) sub off(.a(a), .b(b));
+	sub on(.a(a), .b(c));
+endmodule
+EOF
+hierarchy -check -top top
+select -assert-count 1 top/t:sub*
+select -assert-count 1 top/c:on
+select -assert-none top/c:off
+log -pop
+
+log -header "Reference across a boundary the attribute keeps"
+log -push
+design -reset
+logger -expect log "will not dissolve because of 'keep_hierarchy' attribute" 1
+test_slangdiag -expect "hierarchical reference across preserved module boundary"
+read_slang <<EOF
+(* keep_hierarchy *)
+module submod();
+	wire w = 1;
+endmodule
+
+module top();
+	submod i1();
+	wire g = i1.w;
+endmodule
+EOF
+logger -check-expected
+log -pop
+
+log -header "Interface port on a boundary the attribute keeps"
+log -push
+design -reset
+test_slangdiag -expect "interface port on kept module boundary must be a modport"
+read_slang <<EOF
+interface bus;
+	logic d;
+endinterface
+
+(* keep_hierarchy *)
+module sub(bus b, output wire y);
+	assign y = b.d;
+endmodule
+
+module top(input wire a, output wire y);
+	bus b();
+	assign b.d = a;
+	sub s(.b(b), .y(y));
+endmodule
+EOF
+log -pop
+
+log -header "Attribute with --best-effort-hierarchy"
+log -push
+design -reset
+read_slang --best-effort-hierarchy <<EOF
+(* keep_hierarchy *)
+module sub(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module plain(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module top(input wire a, output wire b, c, d);
+	(* keep_hierarchy = 0 *) sub off(.a(a), .b(b));
+	sub on(.a(a), .b(c));
+	plain p(.a(a), .b(d));
+endmodule
+EOF
+hierarchy -check -top top
+select -assert-count 1 top/c:on
+select -assert-none top/c:off
+select -assert-count 1 top/c:p
+log -pop
+
+log -header "Interface port on a marked boundary with --best-effort-hierarchy"
+log -push
+design -reset
+test_slangdiag -expect "interface port on kept module boundary must be a modport"
+read_slang --best-effort-hierarchy <<EOF
+interface bus;
+	logic d;
+endinterface
+
+(* keep_hierarchy *)
+module sub(bus b, output wire y);
+	assign y = b.d;
+endmodule
+
+module top(input wire a, output wire y);
+	bus b();
+	assign b.d = a;
+	sub s(.b(b), .y(y));
+endmodule
+EOF
+log -pop
+
+log -header "Attribute with --keep-hierarchy"
+log -push
+design -reset
+read_slang --keep-hierarchy <<EOF
+(* keep_hierarchy *)
+module sub(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module plain(input wire a, output wire b);
+	assign b = ~a;
+endmodule
+
+module top(input wire a, output wire b, c, d);
+	(* keep_hierarchy = 0 *) sub off(.a(a), .b(b));
+	sub on(.a(a), .b(c));
+	plain p(.a(a), .b(d));
+endmodule
+EOF
+hierarchy -check -top top
+select -assert-count 1 top/c:on
+select -assert-none top/c:off
+select -assert-count 1 top/c:p
+log -pop
