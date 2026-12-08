@@ -65,6 +65,7 @@ set(ALL_TESTS
     various/issue395.ys
     various/issue400.ys
     various/issue50.ys
+    various/keep_hierarchy_attr.ys
     various/mem_inference.ys
     various/meminit.ys
     various/meminit_partial.ys
