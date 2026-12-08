@@ -3794,19 +3794,22 @@ bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diag
 		}
 	}
 
-	auto mode = settings.hierarchy_mode();
-	const ast::AttributeSymbol *keep_attr = nullptr;
 	if (sym.isModule()) {
 		if (auto attr = find_keep_hierarchy_attr(sym)) {
 			if (attr->getValue().isFalse())
 				return true;
-			keep_attr = attr;
-			mode = SynthesisSettings::ALL;
+
+			if (why_not_dissolved) {
+				auto &note = why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseAttribute, attr->location);
+				note << sym.body.name;
+			}
+
+			return false;
 		}
 	}
 
 	// the rest depends on the hierarchy mode
-	switch (mode) {
+	switch (settings.hierarchy_mode()) {
 	case SynthesisSettings::NONE:
 		return true;
 	case SynthesisSettings::BEST_EFFORT: {
@@ -3832,9 +3835,7 @@ bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diag
 		}
 	case SynthesisSettings::ALL:
 		if (why_not_dissolved) {
-			auto &note = keep_attr
-				? why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseAttribute, keep_attr->location)
-				: why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseKeepHierarchy, sym.location);
+			auto &note = why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseKeepHierarchy, sym.location);
 			note << sym.body.name;
 		}
 		return false;
