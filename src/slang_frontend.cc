@@ -3739,6 +3739,19 @@ bool NetlistContext::is_blackbox(const ast::DefinitionSymbol &sym, slang::Diagno
 	return false;
 }
 
+static const ast::AttributeSymbol *find_keep_hierarchy_attr(const ast::InstanceSymbol &sym)
+{
+	auto &compilation = sym.getParentScope()->getCompilation();
+	for (const ast::Symbol *holder : {static_cast<const ast::Symbol *>(&sym),
+			static_cast<const ast::Symbol *>(&sym.body.getDefinition())}) {
+		for (auto attr : compilation.getAttributes(*holder)) {
+			if (attr->name == "keep_hierarchy"sv)
+				return attr;
+		}
+	}
+	return nullptr;
+}
+
 bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diagnostic *why_not_dissolved)
 {
 	// blackboxes are never dissolved
@@ -3778,6 +3791,20 @@ bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diag
 				}
 				return false;
 			}
+		}
+	}
+
+	if (sym.isModule()) {
+		if (auto attr = find_keep_hierarchy_attr(sym)) {
+			if (attr->getValue().isFalse())
+				return true;
+
+			if (why_not_dissolved) {
+				auto &note = why_not_dissolved->addNote(diag::NoteModuleNotDissolvedBecauseAttribute, attr->location);
+				note << sym.body.name;
+			}
+
+			return false;
 		}
 	}
 
