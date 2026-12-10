@@ -30,6 +30,9 @@
 #include "kernel/yosys_common.h"
 #include "kernel/rtlil.h"
 #include "kernel/log.h"
+#if __has_include("kernel/attributes.h")
+#include "kernel/attributes.h"
+#endif
 #endif
 
 namespace slang_frontend {
@@ -131,7 +134,11 @@ inline void assign_src(RTLIL::AttrObject *obj, SrcHandle src)
 
 inline void merge_src(RTLIL::Module *owner, RTLIL::AttrObject *target, const RTLIL::AttrObject *source)
 {
+#if __has_include("kernel/attributes.h")
+	Yosys::absorb_specialized({owner, target}, {owner, source});
+#else
 	owner->design->absorb_metadata(target, source);
+#endif
 }
 #else
 using SrcHandle = RTLIL::Const;
@@ -152,6 +159,24 @@ inline void merge_src(RTLIL::Module *, RTLIL::AttrObject *target, const RTLIL::A
 	target->add_strpool_attribute(ID::src, source->get_strpool_attribute(ID::src));
 }
 #endif
+
+inline void set_attribute(RTLIL::Module *owner, RTLIL::AttrObject *obj, IdString id, const RTLIL::Const &value)
+{
+#if __has_include("kernel/attributes.h")
+	Yosys::import_attribute({owner, obj}, id, value);
+#else
+	obj->attributes[id] = value;
+#endif
+}
+
+inline void set_attributes(RTLIL::Module *owner, RTLIL::AttrObject *obj, const Yosys::dict<IdString, RTLIL::Const> &attributes)
+{
+#if __has_include("kernel/attributes.h")
+	Yosys::import_attributes({owner, obj}, attributes);
+#else
+	obj->attributes = attributes;
+#endif
+}
 
 using SyncAction = decltype(RTLIL::CaseRule::actions)::value_type;
 
