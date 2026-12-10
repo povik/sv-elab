@@ -819,6 +819,11 @@ public:
 		case ast::UniquePriorityCheck::Unique0:  parallel_case = true; break;
 		case ast::UniquePriorityCheck::None:     break;
 		}
+		// Simulators execute the first matching item when the items of a unique case
+		// overlap (IEEE 1800-2017 12.5.3). Keep that priority when building for formal
+		// verification, so that a proof also covers the overlapping case.
+		if (netlist.settings.formal.value_or(false))
+			parallel_case = false;
 
 		for (auto item : stmt.items) {
 			std::vector<ValuePattern> compares;
