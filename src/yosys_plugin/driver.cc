@@ -256,7 +256,7 @@ template <typename T> void transfer_attrs1(NetlistContext &netlist, T &from, RTL
 				src_attr = value->decode_string();
 			}
 			else
-				to->attributes[intern_id(netlist.backend->canvas, rtlil_id(attr->name))] = *value;
+				set_attribute(netlist.backend->canvas, to, intern_id(netlist.backend->canvas, rtlil_id(attr->name)), *value);
 		}
 	}
 
