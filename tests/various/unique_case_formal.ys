@@ -1,0 +1,28 @@
+# Simulators execute the first matching item when the items of a unique case
+# overlap (IEEE 1800-2017 12.5.3). With --formal the netlist keeps that priority.
+read_slang --formal <<EOF
+module top(input logic a, b, output logic [1:0] u, u0);
+	always_comb begin
+		u = 2'd0;
+		unique case (1'b1)
+			a: u = 2'd1;
+			b: u = 2'd2;
+			default: u = 2'd0;
+		endcase
+	end
+	always_comb begin
+		u0 = 2'd0;
+		unique0 case (1'b1)
+			a: u0 = 2'd1;
+			b: u0 = 2'd2;
+		endcase
+	end
+	always_comb begin
+		assert (!a || u == 2'd1);
+		assert (!a || u0 == 2'd1);
+	end
+endmodule
+EOF
+prep -top top
+chformal -lower
+sat -verify -prove-asserts -show-public top
