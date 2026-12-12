@@ -2508,7 +2508,14 @@ public:
 						if (symbol.isLocalParam())
 							return;
 
+#ifndef SLANG_NO_YOSYS
+						auto value = convert_const_rtlil(netlist, symbol.getValue(), symbol.location);
+						auto converted = value
+						    ? std::make_optional(ir::Const::from_rtlil(*value))
+						    : std::nullopt;
+#else
 						auto converted = netlist.convert_const(symbol.getValue(), symbol.location);
+#endif // SLANG_NO_YOSYS
 						if (converted) {
 							params.push_back({std::string(symbol.name), *converted,
 									(symbol.isImplicitString(
