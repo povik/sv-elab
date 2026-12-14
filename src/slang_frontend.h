@@ -30,8 +30,9 @@
 #include "kernel/yosys_common.h"
 #include "kernel/rtlil.h"
 #include "kernel/log.h"
-#if __has_include("kernel/attributes.h")
-#include "kernel/attributes.h"
+#if __has_include("kernel/attributes/transfer.h")
+#include "kernel/attributes/import_export.h"
+#include "kernel/attributes/transfer.h"
 #endif
 #endif
 
@@ -147,7 +148,7 @@ inline void assign_src(RTLIL::AttrObject *obj, SrcHandle src)
 
 inline void merge_src(RTLIL::Module *owner, RTLIL::AttrObject *target, const RTLIL::AttrObject *source)
 {
-#if __has_include("kernel/attributes.h")
+#if __has_include("kernel/attributes/transfer.h")
 	Yosys::absorb_specialized({owner, target}, {owner, source});
 #else
 	owner->design->absorb_metadata(target, source);
@@ -175,7 +176,7 @@ inline void merge_src(RTLIL::Module *, RTLIL::AttrObject *target, const RTLIL::A
 
 inline void set_attribute([[maybe_unused]] RTLIL::Module *owner, RTLIL::AttrObject *obj, IdString id, const RTLIL::Const &value)
 {
-#if __has_include("kernel/attributes.h")
+#if __has_include("kernel/attributes/transfer.h")
 	Yosys::import_attribute({owner, obj}, id, value);
 #else
 	obj->attributes[id] = value;
@@ -184,7 +185,7 @@ inline void set_attribute([[maybe_unused]] RTLIL::Module *owner, RTLIL::AttrObje
 
 inline void set_attributes([[maybe_unused]] RTLIL::Module *owner, RTLIL::AttrObject *obj, const Yosys::dict<IdString, RTLIL::Const> &attributes)
 {
-#if __has_include("kernel/attributes.h")
+#if __has_include("kernel/attributes/transfer.h")
 	Yosys::import_attributes({owner, obj}, attributes);
 #else
 	obj->attributes = attributes;
