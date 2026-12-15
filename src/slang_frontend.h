@@ -143,16 +143,12 @@ inline SrcHandle make_src(RTLIL::Module *owner, std::string_view src)
 inline void assign_src(RTLIL::AttrObject *obj, SrcHandle src)
 {
 	if (src != SrcHandle::Null)
-		obj->set_src(src);
+		obj->attributes.set_src(src);
 }
 
 inline void merge_src(RTLIL::Module *owner, RTLIL::AttrObject *target, const RTLIL::AttrObject *source)
 {
-#if __has_include("kernel/attributes/transfer.h")
-	Yosys::absorb_specialized({owner, target}, {owner, source});
-#else
-	owner->design->absorb_metadata(target, source);
-#endif
+	Yosys::absorb_attributes({owner, target}, {owner, source});
 }
 #else
 using SrcHandle = RTLIL::Const;
