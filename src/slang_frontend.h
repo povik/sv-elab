@@ -201,13 +201,17 @@ Action make_action(RTLIL::SigSpec lhs, RTLIL::SigSpec rhs, [[maybe_unused]] SrcH
 
 template <typename Rule> void assign_compare_src(Rule *rule, [[maybe_unused]] SrcHandle src)
 {
-	if constexpr (requires(Rule &r) { r.compare_src; })
+	if constexpr (requires(Rule &r) { r.compare_attributes; })
+		rule->compare_attributes.set_src(std::move(src));
+	else if constexpr (requires(Rule &r) { r.compare_src; })
 		rule->compare_src = std::move(src);
 }
 
 template <typename Rule> void assign_signal_src(Rule *rule, [[maybe_unused]] SrcHandle src)
 {
-	if constexpr (requires(Rule &r) { r.signal_src; })
+	if constexpr (requires(Rule &r) { r.signal_attributes; })
+		rule->signal_attributes.set_src(std::move(src));
+	else if constexpr (requires(Rule &r) { r.signal_src; })
 		rule->signal_src = std::move(src);
 }
 
