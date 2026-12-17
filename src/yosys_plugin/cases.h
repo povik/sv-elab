@@ -38,6 +38,7 @@ struct Switch
 	const ast::Statement *statement = nullptr;
 
 	ir::Value signal;
+	slang::SourceRange signal_range;
 	std::vector<Case *> cases;
 
 	bool full_case = false;
@@ -65,9 +66,10 @@ struct Case
 		ir::Value unmasked_rvalue;
 	};
 	std::vector<ValuePattern> compare;
+	slang::SourceRange compare_range;
 	std::vector<Action> actions;
 	std::vector<Switch *> switches;
-	std::vector<RTLIL::SigSig> aux_actions;
+	std::vector<SyncAction> aux_actions;
 
 	~Case()
 	{
@@ -91,6 +93,7 @@ struct Case
 
 		for (auto &pat : compare)
 			rule->compare.push_back(lower_pattern(pat));
+		assign_compare_src(rule, make_src(netlist, compare_range));
 		rule->actions.insert(rule->actions.end(), aux_actions.begin(), aux_actions.end());
 
 		std::vector<Switch *>::iterator it, ite;
@@ -100,10 +103,10 @@ struct Case
 			// opportunistic optimization to reduce tree depth: helps runtime of proc_prune
 			while (it != ite && it + 1 == ite && (*it)->trivial() && !(*it)->cases[0]->statement) {
 				if (!(*it)->cases[0]->aux_actions.empty()) {
-					RTLIL::SwitchRule *sw = new RTLIL::SwitchRule;
+					RTLIL::SwitchRule *sw = new_rule<RTLIL::SwitchRule>(module_of(rule));
 					rule->switches.push_back(sw);
 					sw->signal = {};
-					RTLIL::CaseRule *case2 = new RTLIL::CaseRule;
+					RTLIL::CaseRule *case2 = new_rule<RTLIL::CaseRule>(module_of(rule));
 					sw->cases.push_back(case2);
 					case2->actions = (*it)->cases[0]->aux_actions;
 				}
@@ -116,15 +119,10 @@ struct Case
 		}
 	}
 
-	RTLIL::CaseRule *lower(NetlistContext &netlist)
-	{
-		RTLIL::CaseRule *ret = new RTLIL::CaseRule;
-		copy_into(netlist, ret);
-		return ret;
-	}
+	RTLIL::CaseRule *lower(NetlistContext &netlist);
 
 	void insert_latch_signaling(
-			DiagnosticIssuer &issuer, hashlib::dict<VariableBit, RTLIL::SigSig> &map)
+			NetlistContext &netlist, hashlib::dict<VariableBit, RTLIL::SigSig> &map)
 	{
 		std::vector<Switch *> prepended_switches;
 		std::set<VariableBit> has_mask_switches;
@@ -132,6 +130,7 @@ struct Case
 		for (auto &action : actions) {
 			VariableBits lvalue;
 			ir::Value enables, lstaging, rvalue;
+			SrcHandle src = make_src(netlist, {action.loc});
 
 			for (uint64_t i = 0; i < action.lvalue.bitwidth(); i++) {
 				VariableBit lbit = action.lvalue[i];
@@ -152,25 +151,26 @@ struct Case
 						prepended_switches.push_back(sw);
 						Case *case_ = sw->add_case({Trit::S1});
 						case_->statement = statement;
-						case_->aux_actions.push_back(RTLIL::SigSig(RTLIL::SigSpec(mapped.second),
-								ir::Value(action.unmasked_rvalue[i])));
-						case_->aux_actions.push_back(RTLIL::SigSig(
-								RTLIL::SigSpec(mapped.first), RTLIL::SigSpec(RTLIL::S1)));
+						case_->aux_actions.push_back(make_action(RTLIL::SigSpec(mapped.second),
+								ir::Value(action.unmasked_rvalue[i]), src));
+						case_->aux_actions.push_back(make_action(
+								RTLIL::SigSpec(mapped.first), RTLIL::SigSpec(RTLIL::S1), src));
 						has_mask_switches.insert(lbit);
 					}
 				}
 			}
 
 			if (!lstaging.empty()) {
-				aux_actions.push_back({RTLIL::SigSpec(lstaging), RTLIL::SigSpec(rvalue)});
 				aux_actions.push_back(
-						{RTLIL::SigSpec(enables), RTLIL::SigSpec(RTLIL::S1, enables.size())});
+						make_action(RTLIL::SigSpec(lstaging), RTLIL::SigSpec(rvalue), src));
+				aux_actions.push_back(make_action(
+						RTLIL::SigSpec(enables), RTLIL::SigSpec(RTLIL::S1, enables.size()), src));
 			}
 		}
 
 		for (auto switch_ : switches)
 			for (auto case_ : switch_->cases)
-				case_->insert_latch_signaling(issuer, map);
+				case_->insert_latch_signaling(netlist, map);
 
 		switches.insert(switches.begin(), prepended_switches.begin(), prepended_switches.end());
 	}

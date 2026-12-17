@@ -30,6 +30,10 @@
 #include "kernel/yosys_common.h"
 #include "kernel/rtlil.h"
 #include "kernel/log.h"
+#if __has_include("kernel/attributes/transfer.h")
+#include "kernel/attributes/import_export.h"
+#include "kernel/attributes/transfer.h"
+#endif
 #endif
 
 namespace slang_frontend {
@@ -127,6 +131,105 @@ template <typename T> IdString lookup_id(T *, std::string_view name)
 
 // only used for Yosys lowering
 struct Case;
+
+#if __has_include("kernel/srcpool.h")
+using SrcHandle = Yosys::SrcRef;
+
+inline SrcHandle make_src(RTLIL::Module *owner, std::string_view src)
+{
+	return src.empty() ? SrcHandle() : src_pool(owner).add_parsed(src);
+}
+
+inline void assign_src(RTLIL::AttrObject *obj, SrcHandle src)
+{
+	if (src != SrcHandle::Null)
+		obj->attributes.set_src(src);
+}
+
+inline void merge_src(RTLIL::Module *owner, RTLIL::AttrObject *target, const RTLIL::AttrObject *source)
+{
+	Yosys::absorb_attributes({owner, target}, {owner, source});
+}
+#else
+using SrcHandle = RTLIL::Const;
+
+inline SrcHandle make_src(RTLIL::Module *, std::string_view src)
+{
+	return RTLIL::Const(std::string(src));
+}
+
+inline void assign_src(RTLIL::AttrObject *obj, SrcHandle src)
+{
+	if (src.size())
+		obj->attributes[ID::src] = std::move(src);
+}
+
+inline void merge_src(RTLIL::Module *, RTLIL::AttrObject *target, const RTLIL::AttrObject *source)
+{
+	target->add_strpool_attribute(ID::src, source->get_strpool_attribute(ID::src));
+}
+#endif
+
+inline void set_attribute([[maybe_unused]] RTLIL::Module *owner, RTLIL::AttrObject *obj, IdString id, const RTLIL::Const &value)
+{
+#if __has_include("kernel/attributes/transfer.h")
+	Yosys::import_attribute({owner, obj}, id, value);
+#else
+	obj->attributes[id] = value;
+#endif
+}
+
+inline void set_attributes([[maybe_unused]] RTLIL::Module *owner, RTLIL::AttrObject *obj, const Yosys::dict<IdString, RTLIL::Const> &attributes)
+{
+#if __has_include("kernel/attributes/transfer.h")
+	Yosys::import_attributes({owner, obj}, attributes);
+#else
+	obj->attributes = attributes;
+#endif
+}
+
+using SyncAction = decltype(RTLIL::CaseRule::actions)::value_type;
+
+template <typename Action = SyncAction>
+Action make_action(RTLIL::SigSpec lhs, RTLIL::SigSpec rhs, [[maybe_unused]] SrcHandle src)
+{
+	if constexpr (std::is_same_v<Action, RTLIL::SigSig>)
+		return {std::move(lhs), std::move(rhs)};
+	else
+		return {std::move(lhs), std::move(rhs), std::move(src)};
+}
+
+template <typename Rule> void assign_compare_src(Rule *rule, [[maybe_unused]] SrcHandle src)
+{
+	if constexpr (requires(Rule &r) { r.compare_attributes; })
+		rule->compare_attributes.set_src(std::move(src));
+	else if constexpr (requires(Rule &r) { r.compare_src; })
+		rule->compare_src = std::move(src);
+}
+
+template <typename Rule> void assign_signal_src(Rule *rule, [[maybe_unused]] SrcHandle src)
+{
+	if constexpr (requires(Rule &r) { r.signal_attributes; })
+		rule->signal_attributes.set_src(std::move(src));
+	else if constexpr (requires(Rule &r) { r.signal_src; })
+		rule->signal_src = std::move(src);
+}
+
+template <typename Rule> Rule *new_rule([[maybe_unused]] RTLIL::Module *module)
+{
+	if constexpr (std::is_constructible_v<Rule, RTLIL::Module *>)
+		return new Rule(module);
+	else
+		return new Rule;
+}
+
+template <typename Rule> RTLIL::Module *module_of([[maybe_unused]] Rule *rule)
+{
+	if constexpr (requires(Rule *r) { r->module; })
+		return rule->module;
+	else
+		return nullptr;
+}
 
 #else // SLANG_NO_YOSYS
 
@@ -990,6 +1093,9 @@ ir::Value inside_comparison(EvalContext &eval, ir::Value left, const ast::Expres
 extern std::string hierpath_relative_to(const ast::Scope *relative_to, const ast::Scope *scope);
 std::string format_src(const slang::SourceManager *sm, slang::SourceRange source_range);
 #ifndef SLANG_NO_YOSYS
+SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::SourceRange source_range);
+SrcHandle make_src(NetlistContext &netlist, slang::SourceRange source_range);
+SrcHandle make_src(NetlistContext &netlist, const std::vector<slang::SourceLocation> &locs);
 void transfer_attrs(NetlistContext &netlist, const ast::Symbol &from, RTLIL::AttrObject *to);
 void transfer_attrs(NetlistContext &netlist, const ast::Statement &from, RTLIL::AttrObject *to);
 void transfer_attrs(NetlistContext &netlist, const ast::Expression &from, RTLIL::AttrObject *to);

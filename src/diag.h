@@ -107,6 +107,7 @@ extern slang::DiagCode NoteAsynchronousBranchAssign;
 extern slang::DiagCode NoteMissingAsynchronousAssign;
 extern slang::DiagCode NoteSynchronousBranchAssign;
 extern slang::DiagCode DualEdgeSetResetUnsupported;
+extern slang::DiagCode SrcAttributeNotString;
 
 void setup_messages(slang::DiagnosticEngine &engine);
 }; // namespace diag
