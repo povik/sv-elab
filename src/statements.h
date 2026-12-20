@@ -15,9 +15,6 @@
 #include <string>
 
 #include "backend_builder.h"
-#ifndef SLANG_MUX_LOWERING
-#include "cases.h"
-#endif
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/SemanticFacts.h"
 #include "slang/ast/Statement.h"
@@ -36,7 +33,6 @@ namespace slang_frontend {
 ValuePattern svint_to_pattern(NetlistContext &netlist, const slang::SVInt &svint, bool wildcard_x,
 		bool wildcard_z, slang::SourceLocation loc);
 
-#ifdef SLANG_MUX_LOWERING
 struct SwitchHelper
 {
 	using VariableState = ProceduralContext::VariableState;
@@ -392,157 +388,6 @@ struct SwitchHelper
 		finished = true;
 	}
 };
-
-#else // non SLANG_MUX_LOWERING
-
-struct SwitchHelper
-{
-	Case *parent;
-	Case *&current_case;
-	Switch *sw;
-
-	using VariableState = ProceduralContext::VariableState;
-
-	VariableState &vstate;
-	VariableState::Snapshot save_snap;
-	std::vector<std::tuple<Case *, VariableBits, ir::Value>> branch_updates;
-	bool entered = false, finished = false;
-
-	SwitchHelper(
-			ProceduralContext &context, ir::Value signal, const ast::Statement *statement = nullptr)
-		: parent(context.current_case), current_case(context.current_case), vstate(context.vstate)
-	{
-		sw = parent->add_switch(signal);
-		sw->statement = statement;
-	}
-
-	~SwitchHelper()
-	{
-		assert_invariant(!entered);
-		assert_invariant(branch_updates.empty() || finished);
-	}
-
-	SwitchHelper(const SwitchHelper &) = delete;
-	SwitchHelper &operator=(const SwitchHelper &) = delete;
-	SwitchHelper(SwitchHelper &&other)
-		: parent(other.parent), current_case(other.current_case), sw(other.sw),
-		  vstate(other.vstate), entered(other.entered), finished(other.finished)
-	{
-		branch_updates.swap(other.branch_updates);
-		std::swap(save_snap, other.save_snap);
-		other.entered = false;
-		other.finished = false;
-	}
-
-	void enter_branch(std::vector<ValuePattern> compare,
-			[[maybe_unused]] const ast::Statement *case_statement = nullptr)
-	{
-		save_snap = {};
-		vstate.save(save_snap);
-		assert_invariant(!entered);
-		assert_invariant(current_case == parent);
-		current_case = sw->add_case(compare);
-		current_case->statement = case_statement;
-		entered = true;
-	}
-
-	void exit_branch()
-	{
-		assert_invariant(entered);
-		assert_invariant(current_case != parent);
-		Case *this_case = current_case;
-		current_case = parent;
-		entered = false;
-		auto updates = vstate.restore(save_snap);
-		branch_updates.push_back(std::make_tuple(this_case, updates.first, updates.second));
-	}
-
-	void branch(std::vector<ValuePattern> compare, std::function<void()> f,
-			const ast::Statement *case_statement = nullptr)
-	{
-		// TODO: extend detection
-		if (compare.size() == 1 && compare[0].is_fully_def() && sw->signal.is_fully_def() &&
-				sw->signal.raw() != lower_pattern(compare[0])) {
-			// dead branch
-			return;
-		}
-
-		enter_branch(compare, case_statement);
-		f();
-		exit_branch();
-	}
-
-	void finish(NetlistContext &netlist, bool full_case = false, bool parallel_case = false)
-	{
-		sw->full_case = full_case;
-		sw->parallel_case = parallel_case;
-
-		VariableBits updated_anybranch;
-		for (auto &branch : branch_updates)
-			updated_anybranch.append(std::get<1>(branch));
-		updated_anybranch.sort_and_unify();
-
-		// end-of-scope variables
-		hashlib::pool<Variable> eos_variables;
-
-		auto &va = vstate.visible_assignments;
-		for (auto bit : updated_anybranch)
-			if (bit.variable.kind != Variable::Static && !va.count(bit))
-				eos_variables.insert(bit.variable);
-
-		for (auto chunk : updated_anybranch.chunks()) {
-			if (chunk.variable.kind != Variable::Static && eos_variables.count(chunk.variable)) {
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-					assert_invariant(!va.count(chunk[i]));
-
-				continue;
-			}
-
-			std::string name_suggestion;
-			if (auto symbol = chunk.variable.get_symbol())
-				name_suggestion = RTLIL::unescape_id(netlist.id(*symbol)) + chunk.slice_text();
-
-			AttributeGuard guard(netlist);
-			if (sw->statement)
-				transfer_attrs(netlist, *sw->statement, guard);
-
-			ir::Value w_default = vstate.evaluate(netlist, chunk);
-			ir::Value w = netlist.add_placeholder_signal(chunk.bitwidth(), name_suggestion);
-			parent->aux_actions.push_back(RTLIL::SigSig(w, w_default));
-			vstate.set(chunk, w);
-		}
-
-		for (auto &branch : branch_updates) {
-			Case *rule;
-			VariableBits target;
-			ir::Value source;
-			std::tie(rule, target, source) = branch;
-
-			int done = 0;
-			for (auto chunk : target.chunks()) {
-				if (eos_variables.count(chunk.variable)) {
-					done += (int)chunk.bitwidth();
-					continue;
-				}
-
-				// get the wire (or some part of it) which we created up above
-				ir::Value target_w;
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
-					assert_invariant(va.count(chunk[i]));
-					target_w.append(va.at(chunk[i]));
-				}
-
-				rule->aux_actions.push_back(
-						RTLIL::SigSig(target_w, source.extract(done, (int)chunk.bitwidth())));
-				done += (int)chunk.bitwidth();
-			}
-		}
-
-		finished = true;
-	}
-};
-
-#endif
 
 static const ast::Statement *unwrap_statement(const ast::Statement *statement)
 {

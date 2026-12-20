@@ -140,22 +140,10 @@ void process_freestanding_sva_property(NetlistContext &netlist,
 
 		ProceduralContext procedure(netlist, timing);
 		process_sva_property(statement, block, procedure, clocking_expr.expr);
-
-		RTLIL::Process *rtlil_proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, statement, rtlil_proc);
-#ifndef SLANG_MUX_LOWERING
-		procedure.copy_case_tree_into(rtlil_proc->root_case);
-#endif
 	} else {
 		// No clocking
 		ProceduralContext procedure(netlist, ProcessTiming::implicit);
 		process_sva_property(statement, block, procedure, spec);
-
-		RTLIL::Process *rtlil_proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, statement, rtlil_proc);
-#ifndef SLANG_MUX_LOWERING
-		procedure.copy_case_tree_into(rtlil_proc->root_case);
-#endif
 	}
 }
 

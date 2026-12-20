@@ -126,7 +126,6 @@ template <typename T> IdString lookup_id(T *, std::string_view name)
 #endif
 
 // only used for Yosys lowering
-struct Case;
 
 #else // SLANG_NO_YOSYS
 
@@ -480,12 +479,7 @@ public:
 	EvalContext eval;
 	int effects_priority = 0;
 
-#ifndef SLANG_MUX_LOWERING
-	std::unique_ptr<Case> root_case;
-	Case *current_case;
-#else
 	ir::Net enabled = Trit::S1;
-#endif
 
 	// only used when timing.kind==ProcessTiming::Initial
 	hashlib::dict<VariableBit, Trit> initial_locals_state;
@@ -503,16 +497,10 @@ public:
 	// used to inherit the variable state and effect sequencing of another
 	// ProceduralContext without inheriting the ProcessTiming
 	void inherit_state(ProceduralContext &other);
-#ifndef SLANG_MUX_LOWERING
-	void copy_case_tree_into(RTLIL::CaseRule &rule);
-#endif
 	VariableBits all_driven();
 
-	// Return an enable signal for the current case node
+	// Return an enable signal for the current procedural path
 	ir::Net case_enable();
-
-	// Action priority barrier: creates a trivial empty switch/case
-	void descend_into_empty_case();
 
 #ifndef SLANG_NO_YOSYS
 	// For $check, $print cells

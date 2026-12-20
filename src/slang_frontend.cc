@@ -82,10 +82,6 @@
 #include "kernel/utils.h"
 #endif
 
-#ifndef SLANG_MUX_LOWERING
-#include "cases.h"
-#endif
-
 #include "statements.h"
 #include "slang_frontend.h"
 #include "diag.h"
@@ -298,82 +294,10 @@ const std::optional<TritVector> NetlistContext::convert_const(const slang::Const
 
 };
 
-#ifndef SLANG_MUX_LOWERING
-#include "cases.h"
-#endif
 #include "memory.h"
 
 namespace slang_frontend {
 
-#ifndef SLANG_MUX_LOWERING
-[[maybe_unused]] static hashlib::pool<VariableBit> detect_possibly_unassigned_subset(hashlib::pool<VariableBit> &signals, Case *rule, int level=0)
-{
-	using Yosys::log_signal;
-
-	hashlib::pool<VariableBit> remaining = signals;
-	bool debug = false;
-
-	for (auto &action : rule->actions) {
-		if (debug) {
-			log_debug("%saction %s<=%s (mask %s)\n", std::string(level, ' ').c_str(),
-					  "FIXME" /* log_signal(action.lvalue) */, log_signal(action.unmasked_rvalue), log_signal(action.mask));
-		}
-
-		if (action.mask.is_fully_ones())
-		for (auto bit : action.lvalue)
-			remaining.erase(bit);
-	}
-
-	for (auto switch_ : rule->switches) {
-		if (debug) {
-			log_debug("%sswitch %s\n", std::string(level, ' ').c_str(), log_signal(switch_->signal));
-		}
-
-		if (remaining.empty())
-			break;
-
-		hashlib::pool<VariableBit> new_remaining;
-		Yosys::BitPatternPool pool(switch_->signal);
-		for (auto case_ : switch_->cases) {
-			if (!switch_->signal.empty() && pool.empty())
-				break;
-
-			if (debug) {
-				std::string message = std::string(level, ' ') + "%s case ";
-				for (auto &compare : case_->compare)
-					message += log_signal(lower_pattern(compare)) + " ";
-				log_debug("%s\n", message.c_str());
-			}
-
-			bool selectable = false;
-			if (case_->compare.empty()) {
-				// we have reached a default, by now we know this case is full
-				selectable = pool.take_all() || switch_->signal.empty();
-			} else {
-				for (auto &compare : case_->compare) {
-					if (!compare.is_fully_const()) {
-						if (!pool.empty())
-							selectable = true;
-					} else {
-						if (pool.take(lower_pattern(compare)))
-							selectable = true;
-					}
-				}
-			}
-
-			if (selectable) {
-				for (auto bit : detect_possibly_unassigned_subset(remaining, case_, level + 2))
-					new_remaining.insert(bit);
-			}
-		}
-
-		if (switch_->full_case || pool.empty())
-			remaining.swap(new_remaining);
-	}
-
-	return remaining;
-}
-#endif // SLANG_MUX_LOWERING
 
 // extract trigger for side-effect cells like $print, $check
 #ifndef SLANG_NO_YOSYS
@@ -1713,12 +1637,6 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 					StatementExecutor visitor(context);
 					visitor.eval.ignore_ast_constants = ignore_ast_constants;
 					ret = visitor.handle_call(call);
-
-#ifndef SLANG_MUX_LOWERING
-					RTLIL::Process *proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-					transfer_attrs(netlist, call, proc);
-					context.copy_case_tree_into(proc->root_case);
-#endif
 				}
 			}
 		}
@@ -1825,17 +1743,11 @@ public:
 
 	void handle_comb_like_process([[maybe_unused]] const ast::ProceduralBlockSymbol &symbol, const ast::Statement &body)
 	{
-#ifndef SLANG_MUX_LOWERING
-		RTLIL::Process *proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, body, proc);
-#endif
-
 		ProceduralContext procedure(netlist, ProcessTiming::implicit);
 		body.visit(StatementExecutor(procedure));
 
 		VariableBits all_driven = procedure.all_driven();
 
-#ifdef SLANG_MUX_LOWERING
 		// With mux lowering we emit feedback muxes for latches for now
 		VariableBits cl;
 		ir::Value cr;
@@ -1844,68 +1756,6 @@ public:
 			cr.append(procedure.vstate.visible_assignments.at(driven_bit));
 		}
 		netlist.add_continuous_driver(cl, cr);
-#else
-		hashlib::pool<VariableBit> dangling;
-		if (symbol.procedureKind != ast::ProceduralBlockKind::AlwaysComb) {
-			hashlib::pool<VariableBit> driven_pool = {all_driven.begin(), all_driven.end()};
-			dangling =
-				detect_possibly_unassigned_subset(driven_pool, procedure.root_case.get());
-		}
-
-		// left-hand side and right-hand side of the connections to be made
-		ir::Value cr;
-		VariableBits cl, latch_driven;
-
-		for (auto driven_bit : all_driven) {
-			if (!dangling.count(driven_bit)) {
-				// No latch inferred
-				cl.append(driven_bit);
-				cr.append(procedure.vstate.visible_assignments.at(driven_bit));
-			} else {
-				latch_driven.append(driven_bit);
-			}
-		}
-
-		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysLatch && !cl.empty()) {
-			for (auto chunk : cl.chunks()) {
-				auto &diag = netlist.add_diag(diag::LatchNotInferred, symbol.location);
-				diag << chunk.text();
-			}
-		}
-
-		if (!latch_driven.empty()) {
-			// map from a driven signal to the corresponding enable/staging signal
-			// TODO: SigSig needlessly costly here
-			hashlib::dict<VariableBit, RTLIL::SigSig> signaling;
-			RTLIL::SigSpec enables, all_staging;
-
-			latch_driven.sort_and_unify();
-			for (auto chunk : latch_driven.chunks()) {
-				RTLIL::SigSpec en = netlist.add_placeholder_signal(chunk.bitwidth());
-				RTLIL::SigSpec staging = netlist.add_placeholder_signal(chunk.bitwidth());
-
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
-					RTLIL::Cell *cell = netlist.backend->canvas->addDlatch(netlist.backend->new_id(), en[i],
-											staging[i], netlist.convert_static(chunk[i]), true);
-					netlist.driven_variables.insert(chunk[i]);
-					netlist.register_driven_variables.insert(chunk[i]);
-					transfer_attrs(netlist, symbol, cell);
-					signaling[chunk[i]] = {en[i], staging[i]};
-				}
-				enables.append(en);
-				all_staging.append(staging);
-			}
-
-			procedure.root_case->aux_actions.push_back(
-						{enables, RTLIL::SigSpec(RTLIL::S0, enables.size())});
-			procedure.root_case->aux_actions.push_back(
-						{all_staging, RTLIL::SigSpec(RTLIL::Sx, all_staging.size())});
-			procedure.root_case->insert_latch_signaling(netlist, signaling);
-		}
-
-		procedure.copy_case_tree_into(proc->root_case);
-		netlist.add_continuous_driver(cl, cr);
-#endif
 	}
 
 	void handle_ff_process(const ast::ProceduralBlockSymbol &symbol,
@@ -1917,11 +1767,6 @@ public:
 	{
 		assert_invariant(symbol.getBody().kind == ast::StatementKind::Timed);
 		const auto &timed = symbol.getBody().as<ast::TimedStatement>();
-
-#ifndef SLANG_MUX_LOWERING
-		RTLIL::Process *proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, timed.stmt, proc);
-#endif
 
 		ProcessTiming prologue_timing(ProcessTiming::EdgeTriggered);
 		{
@@ -1939,10 +1784,6 @@ public:
 			for (auto stmt : prologue_statements)
 				stmt->visit(visitor);
 		}
-#ifndef SLANG_MUX_LOWERING
-		prologue.copy_case_tree_into(proc->root_case);
-#endif
-
 		struct Aload {
 			ir::Net trigger;
 			bool trigger_polarity;
@@ -1971,10 +1812,6 @@ public:
 
 			branch.inherit_state(prologue);
 			async_branch.body.visit(StatementExecutor(branch));
-#ifndef SLANG_MUX_LOWERING
-			branch.copy_case_tree_into(proc->root_case);
-#endif
-
 			driven.append(branch.all_driven());
 
 			aloads.push_back({
@@ -2004,10 +1841,6 @@ public:
 			EnterAutomaticScopeGuard guard(sync_branch.eval, prologue_block);
 			sync_branch.inherit_state(prologue);
 			sync_body.visit(StatementExecutor(sync_branch));
-#ifndef SLANG_MUX_LOWERING
-			sync_branch.copy_case_tree_into(proc->root_case);
-#endif
-
 			driven.append(sync_branch.all_driven());
 			driven.sort_and_unify();
 
@@ -2283,13 +2116,6 @@ public:
 				} else {
 					ProceduralContext procedure(netlist, ProcessTiming::implicit);
 					symbol.getBody().visit(StatementExecutor(procedure));
-#ifndef SLANG_NO_YOSYS
-					RTLIL::Process *rtlil_proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-					transfer_attrs(netlist, symbol, rtlil_proc);
-# ifndef SLANG_MUX_LOWERING
-					procedure.copy_case_tree_into(rtlil_proc->root_case);
-# endif
-#endif
 				}
 			}
 		} else {
