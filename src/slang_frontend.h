@@ -7,6 +7,8 @@
 // clang-format off
 #pragma once
 #include <variant>
+#include <memory>
+#include <limits>
 #include <cassert>
 #include <tuple>
 #include <cstdint>
@@ -374,33 +376,48 @@ struct VariableBit
 	std::string text() const;
 };
 
+struct CFGPathPredicate {
+	using Ptr = std::shared_ptr<const CFGPathPredicate>;
+
+	Ptr parent;
+	ir::Net condition;
+	ir::Net enable;
+
+	CFGPathPredicate(Ptr parent_, ir::Net condition, ir::Net enable)
+		: parent(std::move(parent_)), condition(condition), enable(enable)
+	{}
+
+	static Ptr root();
+	static Ptr unreachable();
+};
+
 struct ProceduralState {
 	using Map = hashlib::dict<VariableBit, ir::Net>;
 
 	NetlistContext &netlist;
+	CFGPathPredicate::Ptr predicate;
 	Map visible_assignments;
-	// Path predicate: true when a control flow path leading to this state is
-	// taken.
-	ir::Net enable = Trit::S1;
 
-	explicit ProceduralState(NetlistContext &netlist) : netlist(netlist) {}
+	explicit ProceduralState(NetlistContext &netlist);
 	ProceduralState(const ProceduralState &) = delete;
 	ProceduralState &operator=(const ProceduralState &) = delete;
 	ProceduralState(ProceduralState &&other)
-		: netlist(other.netlist), visible_assignments(std::move(other.visible_assignments)),
-		  enable(std::move(other.enable))
+		: netlist(other.netlist), predicate(std::move(other.predicate)),
+		  visible_assignments(std::move(other.visible_assignments))
 	{}
 	ProceduralState &operator=(ProceduralState &&other)
 	{
 		assert(&netlist == &other.netlist);
+		predicate = std::move(other.predicate);
 		visible_assignments = std::move(other.visible_assignments);
-		enable = std::move(other.enable);
 		return *this;
 	}
 
+	ir::Net enable() const { return predicate->enable; }
+	bool known_unreachable() const { return enable() == Trit::S0; }
+
 	ProceduralState clone() const;
 	ProceduralState branch(ir::Net condition);
-	bool known_unreachable() const { return enable == Trit::S0; }
 
 	void set(VariableBits lhs, ir::Value value);
 	ir::Value evaluate(NetlistContext &netlist, VariableBits vbits);
@@ -577,6 +594,9 @@ public:
 		// this construct.
 		CFGJoinStaging *target = nullptr;
 
+		// Index of this frame in the escape stack.
+		int depth = 0;
+
 		// Non-zero if this is a function
 		const ast::SubroutineSymbol *subroutine = nullptr;
 
@@ -594,29 +614,171 @@ public:
 
 private:
 	std::vector<EscapeFrame> escape_stack;
+	int seen_escapes = std::numeric_limits<int>::max();
 
 public:
 	ProceduralState state;
 
+	friend class EscapeTripwire;
+	friend class CFGJoinStaging;
 	friend class RegisterEscapeConstructGuard;
 };
 
+class EscapeTripwire {
+public:
+	explicit EscapeTripwire(ProceduralContext &context);
+	~EscapeTripwire();
+
+	bool engaged() const { return context.seen_escapes < threshold; }
+
+private:
+	ProceduralContext &context;
+	int saved_seen_escapes;
+	int threshold;
+};
+
+inline bool is_net_const(ir::Net net)
+{
+	return net == Trit::S0 || net == Trit::S1 || net == Trit::Sx;
+}
+
+inline bool is_net_def(ir::Net net)
+{
+	return net == Trit::S0 || net == Trit::S1;
+}
+
+// A single bit position in a match pattern: either a concrete net or a wildcard
+struct PatternBit
+{
+	enum Kind { Concrete, Wildcard } kind;
+	ir::Net net; // meaningful only when kind == Concrete
+
+	PatternBit() : kind(Wildcard) {}
+	PatternBit(ir::Net n) : kind(Concrete), net(n) {}
+	static PatternBit wildcard() { return {}; }
+	bool is_wildcard() const { return kind == Wildcard; }
+	bool is_const() const { return kind == Wildcard || is_net_const(net); }
+	bool operator==(const PatternBit &o) const
+	{
+		if (kind != o.kind)
+			return false;
+		return kind == Wildcard || net == o.net;
+	}
+	bool operator!=(const PatternBit &o) const { return !(*this == o); }
+};
+
+// A match pattern: sequence of PatternBit, used in case compare expressions and `inside` operators
+struct ValuePattern
+{
+	std::vector<PatternBit> bits;
+
+	ValuePattern() {}
+	ValuePattern(ir::Net n) : bits{PatternBit(n)} {}
+	ValuePattern(Trit t) : bits{PatternBit(ir::Net(t))} {}
+
+	// All-concrete pattern from an ir::Value (no wildcards)
+	ValuePattern(ir::Value v)
+	{
+		bits.reserve(v.size());
+		for (uint64_t i = 0; i < v.size(); i++)
+			bits.push_back(PatternBit(v[i]));
+	}
+
+	uint64_t size() const { return bits.size(); }
+	bool empty() const { return bits.empty(); }
+
+	bool is_fully_concrete() const;
+	bool is_fully_def() const;
+	bool is_fully_const() const;
+	ir::Value to_value() const;
+};
+
+// Stages incoming CFG edges; their states are merged when the join is
+// destroyed.
 class CFGJoinStaging {
 public:
-	explicit CFGJoinStaging(ProceduralContext &context);
-	~CFGJoinStaging();
+	CFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate);
+	virtual ~CFGJoinStaging();
 
 	void add_inedge(ProceduralState state);
+	virtual void add_inedge(ProceduralState state,
+			[[maybe_unused]] const std::vector<ValuePattern> &compares,
+			[[maybe_unused]] std::optional<ir::Net> select = std::nullopt)
+	{
+		add_inedge(std::move(state));
+	}
+
 
 	CFGJoinStaging(const CFGJoinStaging &) = delete;
 	CFGJoinStaging &operator=(const CFGJoinStaging &) = delete;
 
-private:
+protected:
 	ProceduralContext &context;
+	CFGPathPredicate::Ptr base_predicate;
 	std::vector<ProceduralState> inedges;
 	bool finalized = false;
+	EscapeTripwire escape_tripwire;
 
+	virtual ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values, const std::vector<ir::Net> &path_selects);
 	void finalize();
+};
+
+// Join for parallel case arms: each inedge optionally supplies a select signal
+// for the Pmux; an inedge without a select is the background (default) value.
+class ParallelCFGJoinStaging : public CFGJoinStaging {
+public:
+	using CFGJoinStaging::CFGJoinStaging;
+	~ParallelCFGJoinStaging() override;
+
+	using CFGJoinStaging::add_inedge;
+	void add_inedge(ProceduralState state, const std::vector<ValuePattern> &compares,
+			std::optional<ir::Net> select = std::nullopt) override;
+
+protected:
+	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values,
+			const std::vector<ir::Net> &path_selects) override;
+
+private:
+	std::vector<std::optional<ir::Net>> inedge_selects;
+};
+
+// Join for emitting a two-way Mux from if/else
+class MuxCFGJoinStaging : public CFGJoinStaging {
+public:
+	MuxCFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate,
+			ir::Net condition);
+	~MuxCFGJoinStaging() override;
+
+protected:
+	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values,
+			const std::vector<ir::Net> &path_selects) override;
+
+private:
+	ir::Net condition;
+};
+
+// Join for dense constant-pattern case statements, emits via Bmux
+class BmuxCFGJoinStaging : public CFGJoinStaging {
+public:
+	BmuxCFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate,
+			ir::Value dispatch);
+	~BmuxCFGJoinStaging() override;
+
+	using CFGJoinStaging::add_inedge;
+	void add_inedge(ProceduralState state, const std::vector<ValuePattern> &compares,
+			std::optional<ir::Net> select = std::nullopt) override;
+
+protected:
+	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values,
+			const std::vector<ir::Net> &path_selects) override;
+
+private:
+	ir::Value dispatch;
+	std::vector<std::vector<ValuePattern>> inedge_compares;
 };
 
 using EscapeConstructKind = ProceduralContext::EscapeFrame::EscapeConstructKind;
@@ -982,62 +1144,6 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	const std::optional<TritVector> convert_const(const slang::ConstantValue &constval, slang::SourceLocation loc);
 
 	void prepare_interface_ports();
-};
-
-inline bool is_net_const(ir::Net net)
-{
-	return net == Trit::S0 || net == Trit::S1 || net == Trit::Sx;
-}
-
-inline bool is_net_def(ir::Net net)
-{
-	return net == Trit::S0 || net == Trit::S1;
-}
-
-// A single bit position in a match pattern: either a concrete net or a wildcard
-struct PatternBit
-{
-	enum Kind { Concrete, Wildcard } kind;
-	ir::Net net; // meaningful only when kind == Concrete
-
-	PatternBit() : kind(Wildcard) {}
-	PatternBit(ir::Net n) : kind(Concrete), net(n) {}
-	static PatternBit wildcard() { return {}; }
-	bool is_wildcard() const { return kind == Wildcard; }
-	bool is_const() const { return kind == Wildcard || is_net_const(net); }
-	bool operator==(const PatternBit &o) const
-	{
-		if (kind != o.kind)
-			return false;
-		return kind == Wildcard || net == o.net;
-	}
-	bool operator!=(const PatternBit &o) const { return !(*this == o); }
-};
-
-// A match pattern: sequence of PatternBit, used in case compare expressions and `inside` operators
-struct ValuePattern
-{
-	std::vector<PatternBit> bits;
-
-	ValuePattern() {}
-	ValuePattern(ir::Net n) : bits{PatternBit(n)} {}
-	ValuePattern(Trit t) : bits{PatternBit(ir::Net(t))} {}
-
-	// All-concrete pattern from an ir::Value (no wildcards)
-	ValuePattern(ir::Value v)
-	{
-		bits.reserve(v.size());
-		for (uint64_t i = 0; i < v.size(); i++)
-			bits.push_back(PatternBit(v[i]));
-	}
-
-	uint64_t size() const { return bits.size(); }
-	bool empty() const { return bits.empty(); }
-
-	bool is_fully_concrete() const;
-	bool is_fully_def() const;
-	bool is_fully_const() const;
-	ir::Value to_value() const;
 };
 
 // slang_frontend.cc

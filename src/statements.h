@@ -93,6 +93,46 @@ static bool patterns_cover_dispatch(
 	return true;
 }
 
+static bool detect_bmux_criteria(
+		ir::Value dispatch, const std::vector<std::vector<ValuePattern>> &compares)
+{
+	int width = (int)dispatch.size();
+	while (width > 0 && dispatch[width - 1] == Trit::S0)
+		width--;
+	if (width == 0)
+		return false;
+
+	size_t no_of_covered_cases = 0;
+	for (auto &branch_compares : compares) {
+		if (branch_compares.empty())
+			break;
+		for (auto &pat : branch_compares) {
+			if ((int)pat.size() < width)
+				continue;
+
+			bool skip_pattern = false;
+			for (int i = width; i < (int)pat.size(); i++) {
+				if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
+					if (!pat.bits[i].is_const())
+						return false;
+					skip_pattern = true;
+					break;
+				}
+			}
+			if (skip_pattern)
+				continue;
+
+			if (!pat.is_fully_const())
+				return false;
+
+			no_of_covered_cases++;
+		}
+	}
+
+	return width <= 24 &&
+		   (no_of_covered_cases > (1 << 24) || ((no_of_covered_cases * 4) >> width) >= 1);
+}
+
 static const ast::Statement *unwrap_statement(const ast::Statement *statement)
 {
 	switch (statement->kind) {
@@ -234,7 +274,7 @@ public:
 			}
 
 			{
-				CFGJoinStaging return_node(context);
+				CFGJoinStaging return_node(context, context.state.predicate);
 				{
 					RegisterEscapeConstructGuard escape_guard(
 							context, EscapeConstructKind::FunctionBody, subroutine, return_node);
@@ -304,9 +344,12 @@ public:
 		require(cond, cond.conditions[0].pattern == NULL);
 
 		ir::Net condition = netlist.ReduceBool(eval(*cond.conditions[0].expr));
+		if (context.timing.kind == ProcessTiming::Initial && condition == Trit::Sx)
+			condition = Trit::S0;
+		CFGPathPredicate::Ptr base_predicate = context.state.predicate;
 		ProceduralState true_state = context.state.branch(condition);
 		ProceduralState false_state = context.take_state();
-		CFGJoinStaging join(context);
+		MuxCFGJoinStaging join(context, base_predicate, condition);
 
 		auto branch = [&](ProceduralState branch_state, const ast::Statement *stmt) {
 			if (branch_state.known_unreachable())
@@ -317,44 +360,28 @@ public:
 			join.add_inedge(context.take_state());
 		};
 
-		branch(std::move(true_state), &cond.ifTrue);
 		branch(std::move(false_state), cond.ifFalse);
+		branch(std::move(true_state), &cond.ifTrue);
 	}
 
 	void handle(const ast::CaseStatement &stmt)
 	{
-		bool match_x, match_z;
 		using Condition = ast::CaseStatementCondition;
+
+		bool match_x = false, match_z = false;
 		switch (stmt.condition) {
-		case Condition::WildcardJustZ:
-			match_x = false;
-			match_z = true;
-			break;
-		case Condition::WildcardXOrZ: match_x = match_z = true; break;
-		default:                      match_x = match_z = false; break;
+		case Condition::WildcardJustZ: match_z = true; break;
+		case Condition::WildcardXOrZ:  match_x = match_z = true; break;
+		default:                       break;
 		}
 
 		ir::Value dispatch = eval(stmt.expr);
+		bool inside_case = stmt.condition == Condition::Inside;
 
-		struct PreparedBranch
-		{
-			ir::Net cond;
-			const ast::Statement *body;
-			std::vector<ValuePattern> compares;
-		};
-		std::vector<PreparedBranch> branches;
-		std::vector<std::vector<ValuePattern>> all_compares;
-
-		for (auto item : stmt.items) {
+		auto prepare_compares = [&](const auto &item) {
 			std::vector<ValuePattern> compares;
 			for (auto expr : item.expressions) {
 				assert_invariant(expr);
-
-				if (stmt.condition == ast::CaseStatementCondition::Inside) {
-					require(stmt, stmt.expr.type->isIntegral());
-					compares.push_back(inside_comparison(eval, dispatch, *expr));
-					continue;
-				}
 
 				if (match_z || match_x) {
 					auto const_result = expr->eval(eval.const_);
@@ -369,55 +396,100 @@ public:
 
 				ValuePattern compare = eval(*expr);
 				if (match_x) {
-					for (auto &bit : compare.bits) {
-						if (bit == PatternBit(Trit::Sx)) {
+					for (auto &bit : compare.bits)
+						if (bit == PatternBit(Trit::Sx))
 							bit = PatternBit::wildcard();
-						}
-					}
 				}
 				assert_invariant(compare.size() == dispatch.size());
 				compares.push_back(compare);
 			}
 			require(stmt, !compares.empty());
+			return compares;
+		};
 
+		struct PreparedBranch
+		{
+			ir::Net cond;
+			const ast::Statement *body;
+		};
+		std::vector<PreparedBranch> branches;
+		std::vector<std::vector<ValuePattern>> branch_compares;
+
+		for (auto &item : stmt.items) {
+			if (inside_case) {
+				require(stmt, stmt.expr.type->isIntegral());
+				ir::Net cond = Trit::S0;
+				for (auto expr : item.expressions) {
+					assert_invariant(expr);
+					cond = netlist.LogicOr(cond, inside_comparison(eval, dispatch, *expr));
+				}
+				branches.push_back({cond, item.stmt});
+				branch_compares.emplace_back();
+				continue;
+			}
+
+			auto compares = prepare_compares(item);
 			ir::Net cond = Trit::S0;
 			for (auto &pat : compares)
 				cond = netlist.LogicOr(cond, matches_pattern(netlist, pat, dispatch));
-			branches.push_back({cond, item.stmt, compares});
-			all_compares.push_back(std::move(compares));
+			branches.push_back({cond, item.stmt});
+			branch_compares.push_back(std::move(compares));
 		}
 
 		bool full_case = stmt.check == ast::UniquePriorityCheck::Priority ||
 						 stmt.check == ast::UniquePriorityCheck::Unique;
-		if (!full_case && !stmt.defaultCase)
-			full_case = patterns_cover_dispatch(dispatch, all_compares);
+		bool parallel_case = stmt.check == ast::UniquePriorityCheck::Unique ||
+							 stmt.check == ast::UniquePriorityCheck::Unique0;
+		if (!inside_case && !full_case && !stmt.defaultCase)
+			full_case = patterns_cover_dispatch(dispatch, branch_compares);
 
 		ProceduralState remaining_state = std::move(context.state);
-		CFGJoinStaging join(context);
+		CFGPathPredicate::Ptr base_predicate = remaining_state.predicate;
+		std::unique_ptr<CFGJoinStaging> join;
+		if (!inside_case && detect_bmux_criteria(dispatch, branch_compares)) {
+			join = std::make_unique<BmuxCFGJoinStaging>(context, base_predicate, dispatch);
+		} else if (parallel_case) {
+			join = std::make_unique<ParallelCFGJoinStaging>(context, base_predicate);
+		} else {
+			join = std::make_unique<CFGJoinStaging>(context, base_predicate);
+		}
 
-		auto branch = [&](ir::Net cond_net, const ast::Statement *body) {
+		size_t branch_count = 0;
+		auto branch = [&](ir::Net cond_net, const ast::Statement *body,
+							  const std::vector<ValuePattern> &compares, bool is_default) {
 			ProceduralState branch_state = remaining_state.branch(cond_net);
 			if (branch_state.known_unreachable())
 				return;
 			context.state = std::move(branch_state);
 			if (body)
 				body->visit(*this);
-			join.add_inedge(context.take_state());
+			ProceduralState edge_state = context.take_state();
+			if (!edge_state.known_unreachable()) {
+				branch_count++;
+				join->add_inedge(std::move(edge_state), compares,
+						/* select for ParallelCFGJoinStaging, if in use */
+						is_default ? std::optional<ir::Net>{} : cond_net);
+			}
 		};
 
-		for (auto &br : branches)
-			branch(br.cond, br.body);
+		for (size_t i = 0; i < branches.size(); i++)
+			branch(branches[i].cond, branches[i].body, branch_compares[i], false);
 
-		if (stmt.defaultCase)
-			branch(Trit::S1, stmt.defaultCase);
-		else if (!full_case && !remaining_state.known_unreachable())
-			join.add_inedge(std::move(remaining_state));
+		if (stmt.defaultCase) {
+			branch(Trit::S1, stmt.defaultCase, {}, true);
+		} else if (!full_case || branch_count == 0) {
+			// Unless a case is explicitly marked full case, it has a
+			// fallthrough arm. Even when it is full case, add a fallthrough
+			// arm when all of its arms were statically determined as
+			// unreachable to contain undefined behavior.
+			join->add_inedge(std::move(remaining_state), {}, std::nullopt);
+		}
 	}
 
 	void handle_loop(
 			const ast::Statement &stmt, const ast::Statement &body, const ast::Expression *cond)
 	{
-		CFGJoinStaging loop_exit(context);
+		CFGJoinStaging loop_exit(context, context.state.predicate);
 		{
 			RegisterEscapeConstructGuard guard1(
 					context, EscapeConstructKind::Loop, &stmt, loop_exit);
@@ -435,7 +507,7 @@ public:
 					break;
 
 				{
-					CFGJoinStaging continue_node(context);
+					CFGJoinStaging continue_node(context, body_state.predicate);
 					{
 						RegisterEscapeConstructGuard guard2(
 								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
@@ -468,7 +540,7 @@ public:
 			return;
 		}
 
-		CFGJoinStaging loop_exit(context);
+		CFGJoinStaging loop_exit(context, context.state.predicate);
 		{
 			RegisterEscapeConstructGuard guard1(
 					context, EscapeConstructKind::Loop, &stmt, loop_exit);
@@ -486,7 +558,7 @@ public:
 					break;
 
 				{
-					CFGJoinStaging continue_node(context);
+					CFGJoinStaging continue_node(context, body_state.predicate);
 					{
 						RegisterEscapeConstructGuard guard2(
 								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
@@ -530,7 +602,7 @@ public:
 		std::vector<slang::ast::ForeachLoopStatement::LoopDim> reversedDims(
 				stmt.loopDims.rbegin(), stmt.loopDims.rend());
 
-		CFGJoinStaging loop_exit(context);
+		CFGJoinStaging loop_exit(context, context.state.predicate);
 		{
 			RegisterEscapeConstructGuard guard1(
 					context, EscapeConstructKind::Loop, &stmt, loop_exit);
@@ -540,7 +612,7 @@ public:
 					break;
 
 				{
-					CFGJoinStaging continue_node(context);
+					CFGJoinStaging continue_node(context, context.state.predicate);
 					{
 						RegisterEscapeConstructGuard guard2(
 								context, EscapeConstructKind::LoopBody, &stmt, continue_node);

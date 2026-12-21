@@ -55,6 +55,7 @@ RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(ProceduralContext &co
 	assert(kind == EscapeConstructKind::FunctionBody);
 	context.escape_stack.emplace_back();
 	auto &construct = context.escape_stack.back();
+	construct.depth = (int)context.escape_stack.size() - 1;
 	construct.kind = kind;
 	construct.subroutine = subroutine;
 	construct.target = &target;
@@ -68,6 +69,7 @@ RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(ProceduralContext &co
 	assert_invariant(kind == EscapeConstructKind::Loop || kind == EscapeConstructKind::LoopBody);
 	context.escape_stack.emplace_back();
 	auto &construct = context.escape_stack.back();
+	construct.depth = (int)context.escape_stack.size() - 1;
 	construct.kind = kind;
 	construct.target = &target;
 }
@@ -89,8 +91,26 @@ void ProceduralContext::signal_escape(
 	}
 	assert_invariant(it != escape_stack.rend());
 	ProceduralState escaped = take_state();
-	if (it->target)
+	if (it->target) {
+		if (!escaped.known_unreachable())
+			seen_escapes = std::min(seen_escapes, it->depth);
 		it->target->add_inedge(std::move(escaped));
+	}
+}
+
+EscapeTripwire::EscapeTripwire(ProceduralContext &context)
+	: context(context), saved_seen_escapes(context.seen_escapes),
+	  threshold((int)context.escape_stack.size())
+{
+	context.seen_escapes = threshold;
+}
+
+EscapeTripwire::~EscapeTripwire()
+{
+	if (engaged())
+		context.seen_escapes = std::min(saved_seen_escapes, context.seen_escapes);
+	else
+		context.seen_escapes = saved_seen_escapes;
 }
 
 const ast::SubroutineSymbol *ProceduralContext::get_current_subroutine()
@@ -107,19 +127,54 @@ RegisterEscapeConstructGuard::~RegisterEscapeConstructGuard()
 	context.escape_stack.pop_back();
 }
 
+CFGPathPredicate::Ptr CFGPathPredicate::root()
+{
+	static CFGPathPredicate::Ptr predicate =
+			std::make_shared<CFGPathPredicate>(nullptr, ir::Net(Trit::S1), ir::Net(Trit::S1));
+	return predicate;
+}
+
+CFGPathPredicate::Ptr CFGPathPredicate::unreachable()
+{
+	static CFGPathPredicate::Ptr predicate =
+			std::make_shared<CFGPathPredicate>(nullptr, ir::Net(Trit::S0), ir::Net(Trit::S0));
+	return predicate;
+}
+
+ProceduralState::ProceduralState(NetlistContext &netlist)
+	: netlist(netlist), predicate(CFGPathPredicate::root())
+{}
+
 ProceduralState ProceduralState::clone() const
 {
 	ProceduralState ret(netlist);
+	ret.predicate = predicate;
 	ret.visible_assignments = visible_assignments;
-	ret.enable = enable;
 	return ret;
 }
 
 ProceduralState ProceduralState::branch(ir::Net condition)
 {
+	if (condition == Trit::S1) {
+		ProceduralState ret = std::move(*this);
+		*this = ProceduralState(netlist);
+		predicate = CFGPathPredicate::unreachable();
+		return ret;
+	}
+	if (condition == Trit::S0) {
+		ProceduralState ret(netlist);
+		ret.predicate = CFGPathPredicate::unreachable();
+		return ret;
+	}
+
+	ir::Net negated_condition = netlist.LogicNot(condition);
+	CFGPathPredicate::Ptr true_predicate = std::make_shared<CFGPathPredicate>(
+			predicate, condition, netlist.LogicAnd(predicate->enable, condition));
+	CFGPathPredicate::Ptr false_predicate = std::make_shared<CFGPathPredicate>(
+			predicate, negated_condition, netlist.LogicAnd(predicate->enable, negated_condition));
 	ProceduralState ret = clone();
-	ret.enable = netlist.LogicAnd(enable, condition);
-	enable = netlist.LogicAnd(enable, netlist.LogicNot(condition));
+	ret.predicate = std::move(true_predicate);
+	predicate = std::move(false_predicate);
 	return ret;
 }
 
@@ -135,7 +190,7 @@ ProceduralState ProceduralContext::take_state()
 {
 	ProceduralState ret = std::move(state);
 	state = ProceduralState(netlist);
-	state.enable = Trit::S0;
+	state.predicate = CFGPathPredicate::unreachable();
 	return ret;
 }
 
@@ -173,7 +228,7 @@ ir::Net ProceduralContext::case_enable()
 	if (timing.kind == ProcessTiming::Initial) {
 		return Trit::S1;
 	}
-	return state.enable;
+	return state.enable();
 }
 
 void crop_zero_mask(const ir::Value &mask, ir::Value &target)
@@ -570,14 +625,14 @@ void UnrollLimitTracking::exit_call()
 		call_error_issued = false;
 }
 
-CFGJoinStaging::CFGJoinStaging(ProceduralContext &context) : context(context)
+CFGJoinStaging::CFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate)
+	: context(context), base_predicate(std::move(base_predicate)), escape_tripwire(context)
 {}
 
 CFGJoinStaging::~CFGJoinStaging()
 {
-	assert_invariant(!finalized);
-	finalize();
-	finalized = true;
+	if (!finalized)
+		finalize();
 }
 
 void CFGJoinStaging::add_inedge(ProceduralState state)
@@ -590,16 +645,21 @@ void CFGJoinStaging::add_inedge(ProceduralState state)
 void CFGJoinStaging::finalize()
 {
 	assert_invariant(!finalized);
+	finalized = true;
 	auto &netlist = context.netlist;
 
 	if (inedges.empty()) {
 		context.state = ProceduralState(netlist);
-		context.state.enable = Trit::S0;
+		context.state.predicate = CFGPathPredicate::unreachable();
 		return;
 	}
 
 	if (inedges.size() == 1) {
 		context.state = std::move(inedges[0]);
+		// Apply the same base predicate restore to the single-edge case as
+		// well; see below for the rationale.
+		if (!escape_tripwire.engaged())
+			context.state.predicate = base_predicate;
 		return;
 	}
 
@@ -609,12 +669,48 @@ void CFGJoinStaging::finalize()
 			updated.append(entry.first);
 	updated.sort_and_unify();
 
-	ir::Value inedge_enables;
-	for (auto &edge : inedges)
-		inedge_enables.append(edge.enable);
+	assert_invariant(base_predicate != nullptr);
 
+	// TODO: cache storage could later be moved onto CFGPathPredicate itself
+	// in a scratch field.
+	hashlib::dict<const CFGPathPredicate *, ir::Net> local_select_cache;
+	local_select_cache[base_predicate.get()] = Trit::S1;
+
+	auto local_select = [&](const ProceduralState &edge) -> ir::Net {
+		std::vector<const CFGPathPredicate *> chain;
+		const CFGPathPredicate *predicate = edge.predicate.get();
+		while (!local_select_cache.count(predicate)) {
+			assert_invariant(predicate != nullptr);
+			chain.push_back(predicate);
+			predicate = predicate->parent.get();
+		}
+
+		ir::Net ret = local_select_cache.at(predicate);
+		for (auto it = chain.rbegin(); it != chain.rend(); it++) {
+			ret = netlist.LogicAnd(ret, (*it)->condition);
+			local_select_cache[*it] = ret;
+		}
+		return ret;
+	};
+
+	std::vector<ir::Net> path_selects;
+	for (auto &edge : inedges)
+		path_selects.push_back(local_select(edge));
+
+	// Restoring the base predicate when no escape occurred keeps the undefined
+	// behavior of a case explicitly annotated 'full' from spreading downstream
+	// and makes for simpler downstream control logic.
 	ProceduralState result(netlist);
-	result.enable = netlist.ReduceBool(inedge_enables);
+	if (!escape_tripwire.engaged()) {
+		result.predicate = base_predicate;
+	} else {
+		ir::Value inedge_selects;
+		for (auto select : path_selects)
+			inedge_selects.append(select);
+		ir::Net local_enable = netlist.ReduceBool(inedge_selects);
+		result.predicate = std::make_shared<CFGPathPredicate>(base_predicate, local_enable,
+				netlist.LogicAnd(base_predicate->enable, local_enable));
+	}
 
 	auto edge_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
 		if (auto it = edge.visible_assignments.find(bit); it != edge.visible_assignments.end())
@@ -640,23 +736,184 @@ void CFGJoinStaging::finalize()
 			muxed.append(bit);
 	}
 
-	// TODO: Muxing is currently driven directly by the inedge enable
-	// signals. Optimize this later (e.g. leverage mutual exclusivity of
-	// the selects or simplify redundant enable conditions).
+	// Selects use only the path predicate conditions below the base predicate;
+	// its enable is factored into the result predicate. Materialized full
+	// enables are allowed to contain redundant gates for synthesis to clean up.
 	for (auto chunk : muxed.chunks()) {
-		ir::Value words;
-		for (auto &edge : inedges)
+		std::vector<ir::Value> values;
+		for (auto &edge : inedges) {
+			ir::Value word;
 			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-				words.append(edge_value(edge, chunk[i]));
+				word.append(edge_value(edge, chunk[i]));
+			values.push_back(std::move(word));
+		}
 
-		ir::Value merged =
-				netlist.Pmux(ir::Net(Trit::Sx).repeat(chunk.bitwidth()), words, inedge_enables);
+		ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
 
 		for (uint64_t i = 0; i < chunk.bitwidth(); i++)
 			result.visible_assignments[chunk[i]] = merged[i];
 	}
 
 	context.state = std::move(result);
+}
+
+ir::Value CFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+		const std::vector<ir::Value> &values, const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == path_selects.size());
+	ir::Value words;
+	for (auto &word : values)
+		words.append(word);
+	ir::Value selects;
+	for (auto select : path_selects)
+		selects.append(select);
+	return netlist.Pmux(ir::Net(Trit::Sx).repeat(chunk.bitwidth()), words, selects);
+}
+
+ParallelCFGJoinStaging::~ParallelCFGJoinStaging()
+{
+	finalize();
+}
+
+void ParallelCFGJoinStaging::add_inedge(ProceduralState state,
+		[[maybe_unused]] const std::vector<ValuePattern> &compares, std::optional<ir::Net> select)
+{
+	if (state.known_unreachable())
+		return;
+	inedge_selects.push_back(select);
+	CFGJoinStaging::add_inedge(std::move(state));
+}
+
+ir::Value ParallelCFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+		const std::vector<ir::Value> &values,
+		[[maybe_unused]] const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == inedges.size());
+	assert_invariant(inedge_selects.size() == inedges.size());
+
+	ir::Value default_word = ir::Net(Trit::Sx).repeat(chunk.bitwidth());
+	ir::Value words, selects;
+	bool has_background = false;
+	for (size_t i = 0; i < values.size(); i++) {
+		if (inedge_selects[i]) {
+			words.append(values[i]);
+			selects.append(*inedge_selects[i]);
+		} else {
+			assert_invariant(!has_background);
+			default_word = values[i];
+			has_background = true;
+		}
+	}
+
+	if (selects.empty())
+		return default_word;
+	return netlist.Pmux(default_word, words, selects);
+}
+
+MuxCFGJoinStaging::MuxCFGJoinStaging(
+		ProceduralContext &context, CFGPathPredicate::Ptr base_predicate, ir::Net condition)
+	: CFGJoinStaging(context, std::move(base_predicate)), condition(condition)
+{}
+
+MuxCFGJoinStaging::~MuxCFGJoinStaging()
+{
+	finalize();
+}
+
+ir::Value MuxCFGJoinStaging::mux_chunk(NetlistContext &netlist,
+		[[maybe_unused]] const VariableChunk &chunk, const std::vector<ir::Value> &values,
+		[[maybe_unused]] const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == 2);
+	return netlist.Mux(values[0], values[1], condition);
+}
+
+BmuxCFGJoinStaging::BmuxCFGJoinStaging(
+		ProceduralContext &context, CFGPathPredicate::Ptr base_predicate, ir::Value dispatch)
+	: CFGJoinStaging(context, std::move(base_predicate)), dispatch(std::move(dispatch))
+{}
+
+BmuxCFGJoinStaging::~BmuxCFGJoinStaging()
+{
+	finalize();
+}
+
+void BmuxCFGJoinStaging::add_inedge(ProceduralState state,
+		const std::vector<ValuePattern> &compares, [[maybe_unused]] std::optional<ir::Net> select)
+{
+	if (state.known_unreachable())
+		return;
+	inedge_compares.push_back(compares);
+	CFGJoinStaging::add_inedge(std::move(state));
+}
+
+ir::Value BmuxCFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+		const std::vector<ir::Value> &values,
+		[[maybe_unused]] const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == inedge_compares.size());
+	assert_invariant(values.size() == inedges.size());
+
+	int width = (int)dispatch.size();
+	while (width > 0 && dispatch[width - 1] == Trit::S0)
+		width--;
+	assert_invariant(width > 0 && width <= 24);
+
+	ir::Value bmux_a = ir::Net(Trit::Sx).repeat(chunk.bitwidth() << width);
+	for (size_t idx = inedges.size(); idx-- > 0;) {
+		auto &compares = inedge_compares[idx];
+		ir::Value chunk_updated = values[idx];
+
+		if (compares.empty()) {
+			bmux_a = chunk_updated.repeat(1 << width);
+			continue;
+		}
+
+		for (auto &pat : compares) {
+			if ((int)pat.size() < width)
+				continue;
+
+			bool ignore_pattern = false;
+			for (int i = width; i < (int)pat.size(); i++) {
+				if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
+					assert_invariant(pat.bits[i].is_const());
+					ignore_pattern = true;
+					break;
+				}
+			}
+			if (ignore_pattern)
+				continue;
+
+			uint64_t base = 0;
+			uint64_t dc_mask = 0;
+			for (int i = 0; i < width; i++) {
+				auto bit = pat.bits[i];
+				if (bit.is_wildcard()) {
+					dc_mask |= ((uint64_t)1) << i;
+				} else if (bit == PatternBit(Trit::S1)) {
+					base |= ((uint64_t)1) << i;
+				} else if (bit == PatternBit(Trit::S0)) {
+					// do nothing
+				} else if (bit == PatternBit(Trit::Sx)) {
+					ignore_pattern = true;
+				} else {
+					assert_invariant(false && "unreachable");
+				}
+			}
+			if (ignore_pattern)
+				continue;
+
+			for (uint64_t dc_val = 0;; dc_val = (((dc_val | ~dc_mask) + 1) & dc_mask)) {
+				uint64_t base_idx = (base | dc_val) * chunk.bitwidth();
+				for (uint64_t offset = 0; offset < chunk.bitwidth(); offset++)
+					bmux_a[base_idx + offset] = chunk_updated[offset];
+				if (dc_val == dc_mask)
+					break;
+			}
+		}
+	}
+
+	return netlist.Bmux(bmux_a, dispatch.extract(0, width));
 }
 
 }; // namespace slang_frontend

@@ -69,3 +69,31 @@ endmodule
 EOF
 memory_collect
 select -assert-none t:$mem_v2
+
+# The full-case assumption of a priority case must not gate statements which
+# come after the case (in this case, a following memory write).
+design -reset
+read_slang <<EOF
+module leak_mem_gate(input logic clk, s, input logic [1:0] wa, ra,
+					 input logic [3:0] d, output logic [3:0] q);
+	logic [3:0] mem [4];
+	always_ff @(posedge clk) begin
+		priority case (s) 1'b1: ; endcase
+		mem[wa] <= d;
+	end
+	assign q = mem[ra];
+endmodule
+module leak_mem_gold(input logic clk, s, input logic [1:0] wa, ra,
+					 input logic [3:0] d, output logic [3:0] q);
+	logic [3:0] mem [4];
+	always_ff @(posedge clk)
+		mem[wa] <= d;
+	assign q = mem[ra];
+endmodule
+EOF
+proc
+memory
+opt_clean
+equiv_make leak_mem_gold leak_mem_gate leak_mem_equiv
+equiv_induct leak_mem_equiv
+equiv_status -assert leak_mem_equiv
