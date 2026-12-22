@@ -1150,6 +1150,7 @@ struct SynthesisSettings {
 	std::optional<bool> ast_compilation_only;
 	std::optional<bool> no_default_translate_off;
 	std::optional<bool> allow_dual_edge_ff;
+	std::optional<bool> allow_always_comb_latches;
 	std::optional<bool> no_synthesis_define;
 	std::optional<bool> formal;
 	std::optional<UdpHandleMode> udp_handling;

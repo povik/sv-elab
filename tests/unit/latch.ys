@@ -77,7 +77,7 @@ equiv_induct latch02_equiv
 equiv_status -assert
 
 design -reset
-read_slang <<EOF
+read_slang --allow-always_comb-latches <<EOF
 module latch03_gate(input logic en,
 					input logic [3:0] d, output logic [3:0] q);
 	always_comb begin
@@ -109,7 +109,7 @@ equiv_induct latch03_equiv
 equiv_status -assert
 
 design -reset
-read_slang <<EOF
+read_slang --allow-always_comb-latches <<EOF
 module latch04_gate(input logic a, output logic [3:0] y);
 	function [3:0] f(input logic a);
 		if (a)
@@ -122,3 +122,41 @@ EOF
 
 check -assert
 select -assert-count 4 latch04_gate/t:$dlatch
+
+# A latch inferred from an always_comb block is an error by default...
+design -reset
+test_slangdiag -expect "latch inferred for variable 'latch05_gate.q' driven from always_comb procedure (override with '--allow-always_comb-latches')"
+read_slang <<EOF
+module latch05_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+
+# ...and can be downgraded to a warning with --allow-always_comb-latches
+design -reset
+test_slangdiag -expect "latch inferred for variable 'latch06_gate.q' driven from always_comb procedure (override with '--allow-always_comb-latches')"
+read_slang --allow-always_comb-latches <<EOF
+module latch06_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+
+design -reset
+read_slang --allow-always_comb-latches <<EOF
+module latch07_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+select -assert-count 4 latch07_gate/t:$dlatch

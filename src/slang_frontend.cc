@@ -150,6 +150,8 @@ void SynthesisSettings::addOptions(slang::CommandLine &cmdLine) {
 				"Do not interpret any comment directives marking disabled input unless specified with '--translate-off-format'");
 	cmdLine.add("--allow-dual-edge-ff", allow_dual_edge_ff,
 				"Allow synthesis of dual-edge flip-flops (@(edge))");
+	cmdLine.add("--allow-always_comb-latches", allow_always_comb_latches,
+				"Allow synthesis of latches inferred from always_comb procedures (downgrade the error to a warning)");
 	cmdLine.add("--no-synthesis-define", no_synthesis_define,
 				"Don't add implicit -D SYNTHESIS");
 	cmdLine.add("--formal", formal,
@@ -1714,6 +1716,7 @@ public:
 
 		VariableBits all_driven = procedure.all_driven();
 		VariableBits direct_bits;
+		VariableBits latched_bits;
 		ir::Value direct_rvalue;
 
 		for (auto driven_bit : all_driven) {
@@ -1768,6 +1771,15 @@ public:
 					netlist.convert_static(VariableBits(driven_bit)), true);
 			netlist.driven_variables.insert(driven_bit);
 			netlist.register_driven_variables.insert(driven_bit);
+			latched_bits.append(driven_bit);
+		}
+
+		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysComb &&
+				!latched_bits.empty()) {
+			for (auto chunk : latched_bits.chunks()) {
+				auto &diag = netlist.add_diag(diag::LatchInferredAlwaysComb, symbol.location);
+				diag << chunk.text();
+			}
 		}
 
 		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysLatch &&
@@ -3996,6 +4008,9 @@ void fixup_options(SynthesisSettings &settings, slang::driver::Driver &driver)
 	if (!settings.formal.value_or(false) && !settings.no_synthesis_define.value_or(false)) {
 		driver.options.defines.push_back("SYNTHESIS=1");
 	}
+
+	if (settings.allow_always_comb_latches.value_or(false))
+		driver.diagEngine.setSeverity(diag::LatchInferredAlwaysComb, slang::DiagnosticSeverity::Warning);
 
 	if (!settings.no_default_translate_off.value_or(false)) {
 		auto &format_list = driver.options.translateOffOptions;

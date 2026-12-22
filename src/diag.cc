@@ -155,6 +155,7 @@ DiagCode NoteMissingAsynchronousAssign(DiagSubsystem::Netlist, 1102);
 DiagCode NoteSynchronousBranchAssign(DiagSubsystem::Netlist, 1103);
 DiagCode DualEdgeSetResetUnsupported(DiagSubsystem::Netlist, 1104);
 DiagCode NoteModuleNotDissolvedBecauseAttribute(DiagSubsystem::Netlist, 1105);
+DiagCode LatchInferredAlwaysComb(DiagSubsystem::Netlist, 1106);
 
 DiagGroup unsynthesizable("unsynthesizable",
 		{IffUnsupported, GenericTimingUnsyn, BothEdgesUnsupported, ExpectingIfElseAload,
@@ -184,6 +185,9 @@ void setup_messages(slang::DiagnosticEngine &engine)
 
 	engine.setMessage(LatchNotInferred, "latch not inferred for variable '{}' driven from always_latch procedure");
 	engine.setSeverity(LatchNotInferred, DiagnosticSeverity::Warning);
+
+	engine.setMessage(LatchInferredAlwaysComb, "latch inferred for variable '{}' driven from always_comb procedure (override with '--allow-always_comb-latches')");
+	engine.setSeverity(LatchInferredAlwaysComb, DiagnosticSeverity::Error);
 
 	engine.setMessage(MissingAload, "asynchronous load value missing for variable '{}'");
 	engine.setSeverity(MissingAload, DiagnosticSeverity::Warning);
