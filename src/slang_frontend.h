@@ -361,7 +361,13 @@ struct VariableBit
 	Label label() const { return std::make_tuple(variable, offset); }
 
 	bool operator==(const VariableBit &other) const { return label() == other.label(); }
-	bool operator<(const VariableBit &other) const { return label() < other.label(); }
+	bool operator<(const VariableBit &other) const
+	{
+		// Ordering distinct variables is expensive, so do it at most once
+		if (variable == other.variable)
+			return offset < other.offset;
+		return variable < other.variable;
+	}
 #if YS_HASHING_VERSION >= 1
 	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const
 	{

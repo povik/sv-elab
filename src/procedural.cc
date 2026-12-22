@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backend_builder.h"
@@ -236,36 +237,29 @@ ir::Net ProceduralContext::case_enable()
 	return state.enable();
 }
 
-void crop_zero_mask(const ir::Value &mask, ir::Value &target)
+// Drops the bit positions at which `mask` equals `dropped`
+static void crop_masked_bits(Trit dropped, VariableBits &lvalue, ir::Value &rvalue, ir::Value &mask)
 {
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::S0)
-			target.remove(i, 1);
-	}
-}
+	uint64_t width = mask.size();
+	uint64_t i = 0;
+	while (i < width && std::as_const(mask)[i] != dropped)
+		i++;
+	if (i == width)
+		return;
 
-void crop_zero_mask(const ir::Value &mask, VariableBits &target)
-{
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::S0)
-			target.remove(i);
+	VariableBits kept_lvalue = lvalue.extract(0, i);
+	ir::Value kept_rvalue = rvalue.extract(0, i);
+	ir::Value kept_mask = mask.extract(0, i);
+	for (i++; i < width; i++) {
+		if (std::as_const(mask)[i] == dropped)
+			continue;
+		kept_lvalue.append(lvalue[i]);
+		kept_rvalue.append(std::as_const(rvalue)[i]);
+		kept_mask.append(std::as_const(mask)[i]);
 	}
-}
-
-void crop_undef_mask(const ir::Value &mask, ir::Value &target)
-{
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::Sx)
-			target.remove(i, 1);
-	}
-}
-
-void crop_undef_mask(const ir::Value &mask, VariableBits &target)
-{
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::Sx)
-			target.remove(i);
-	}
+	lvalue = std::move(kept_lvalue);
+	rvalue = std::move(kept_rvalue);
+	mask = std::move(kept_mask);
 }
 
 void ProceduralContext::update_variable_state(slang::SourceLocation loc, VariableBits lvalue,
@@ -274,9 +268,7 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 	assert_invariant(lvalue.bitwidth() == (uint64_t)unmasked_rvalue.size());
 	assert_invariant(lvalue.bitwidth() == (uint64_t)mask.size());
 
-	crop_zero_mask(mask, lvalue);
-	crop_zero_mask(mask, unmasked_rvalue);
-	crop_zero_mask(mask, mask);
+	crop_masked_bits(Trit::S0, lvalue, unmasked_rvalue, mask);
 
 	for (auto chunk : lvalue.chunks()) {
 		if (chunk.variable.kind == Variable::Static) {
@@ -317,9 +309,7 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 	}
 
 	if (timing.kind == ProcessTiming::Initial) {
-		crop_undef_mask(mask, lvalue);
-		crop_undef_mask(mask, unmasked_rvalue);
-		crop_undef_mask(mask, mask);
+		crop_masked_bits(Trit::Sx, lvalue, unmasked_rvalue, mask);
 
 		ir::Value &rvalue = unmasked_rvalue;
 
@@ -600,7 +590,7 @@ void ProceduralContext::record_assignment(
 			continue;
 
 		state.may_assigned.insert(bit);
-		bool full_mask = mask.is_fully_ones() || mask[i] == Trit::S1;
+		bool full_mask = mask[i] == Trit::S1;
 		if (full_mask)
 			state.def_assigned.insert(bit);
 
@@ -628,7 +618,7 @@ void ProceduralContext::record_secondary_assignment(
 			continue;
 
 		ir::Value value(unmasked_rvalue[i]);
-		bool full_mask = mask.is_fully_ones() || mask[i] == Trit::S1;
+		bool full_mask = mask[i] == Trit::S1;
 		if (!full_mask) {
 			auto it = state.secondary_assignments.find(bit);
 			ir::Net old = it != state.secondary_assignments.end() ? it->second : ir::Net(Trit::Sx);
