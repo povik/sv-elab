@@ -1,0 +1,29 @@
+# Function-internal static variables must not be
+# reported as missing asynchronous load values when their signals are deferred.
+read_slang --top mwe <<EOF
+module mwe (
+	input logic i_clk,
+	input logic i_rst_n,
+	input logic [7:0] in,
+	output logic [8:0] o1
+);
+function logic [8:0] my_sum(logic [7:0] a, logic [7:0] b);
+	logic [8:0] out;
+	out = a + b;
+	return out;
+endfunction
+
+logic [7:0] test;
+assign test = 7'd5;
+
+always_ff @(posedge i_clk or negedge i_rst_n) begin : p_seq
+	if (~i_rst_n)
+		o1 <= 0;
+	else
+		o1 <= my_sum(test, 3);
+end
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+select -assert-count 1 mwe/t:$aldff

@@ -160,3 +160,44 @@ module latch07_gate(input logic en,
 endmodule
 EOF
 select -assert-count 4 latch07_gate/t:$dlatch
+
+# A deferred function-local variable materialized by a reader still gets its
+# latch driver and diagnostic emitted.
+design -reset
+test_slangdiag -expect "latch inferred for variable 'latch_materialize_gate.f.c' driven from always_comb procedure (override with '--allow-always_comb-latches')"
+read_slang <<EOF
+module latch_materialize_gate(input logic en, input logic a, output logic [3:0] y);
+	function [3:0] f(input logic a);
+		static logic [3:0] c;
+		c = c + 4'd1;
+		if (a)
+			return c;
+		return 4'd2;
+	endfunction
+
+	always_comb begin
+		if (en)
+			y = f(a);
+	end
+endmodule
+EOF
+
+design -reset
+read_slang --allow-always_comb-latches <<EOF
+module latch_materialize_gate(input logic en, input logic a, output logic [3:0] y);
+	function [3:0] f(input logic a);
+		static logic [3:0] c;
+		c = c + 4'd1;
+		if (a)
+			return c;
+		return 4'd2;
+	endfunction
+
+	always_comb begin
+		if (en)
+			y = f(a);
+	end
+endmodule
+EOF
+select -assert-count 8 latch_materialize_gate/t:$dlatch
+

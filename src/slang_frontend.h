@@ -6,6 +6,7 @@
 //
 // clang-format off
 #pragma once
+#include <functional>
 #include <variant>
 #include <vector>
 #include <memory>
@@ -1211,6 +1212,23 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	const ir::Value &add_wire(const ast::ValueSymbol &sym);
 	const ir::Value &wire(const ast::Symbol &sym);
 	ir::Value convert_static(VariableBits bits);
+
+	using DeferredDriverFn = std::function<void(ir::Value)>;
+	struct DeferredDriver {
+		uint64_t base;
+		uint64_t length;
+		DeferredDriverFn emit;
+	};
+
+	// Function-local static variables (including formal arguments and the
+	// implicit return value) get their signal and drivers materialized lazily,
+	// only when their signal is actually read. Without a reader the values are
+	// only used through procedural state inside inlined function calls.
+	bool is_deferred_symbol(const ast::ValueSymbol &sym) const;
+	void emit_or_defer_driver(const VariableChunk &chunk, const ast::Symbol *attr_source,
+			DeferredDriverFn emit);
+	void flush_deferred_drivers(const ast::Symbol *symbol, ir::Value signal);
+	hashlib::dict<const ast::Symbol*, std::vector<DeferredDriver>> deferred_drivers;
 
 	hashlib::dict<const ast::Symbol*, ir::Memory *> emitted_mems;
 

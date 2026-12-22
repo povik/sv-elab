@@ -129,6 +129,9 @@ void evaluate_decl_initializers(NetlistContext &netlist)
 void finalize_variable_initialization(NetlistContext &netlist)
 {
 	visit_netlist_variables(netlist, [&](const ast::ValueSymbol &symbol) {
+		if (netlist.is_deferred_symbol(symbol) && !netlist.wire_cache.count(&symbol))
+			return;
+
 		const ast::VariableSymbol *variable_symbol = nullptr;
 		if (ast::VariableSymbol::isKind(symbol.kind)) {
 			variable_symbol = &symbol.as<ast::VariableSymbol>();

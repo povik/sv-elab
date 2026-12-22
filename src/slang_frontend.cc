@@ -571,14 +571,26 @@ void NetlistContext::add_continuous_driver(VariableBits lhs, ir::Value rhs)
 			for (uint64_t i = 0; i < size; i++) {
 				special_net_drivers[chunk[i]].append(rhs[(int)(base + i)]);
 			}
+		} else if (chunk.variable.kind == Variable::Static &&
+				chunk.variable.get_symbol() &&
+				is_deferred_symbol(*chunk.variable.get_symbol()) &&
+				!wire_cache.count(chunk.variable.get_symbol())) {
+			register_driven(VariableBits(chunk));
+			ir::Value span_rhs = rhs.extract((int)base, (int)size);
+			emit_or_defer_driver(chunk, nullptr,
+					[this, span_rhs = std::move(span_rhs)](ir::Value target) mutable {
+						connect(target, std::move(span_rhs));
+					});
 		} else {
 			cl.append(chunk);
 			cr.append(rhs.extract((int)base, (int)size));
 		}
 	}
 
-	register_driven(cl);
-	connect(convert_static(cl), cr);
+	if (!cl.empty()) {
+		register_driven(cl);
+		connect(convert_static(cl), cr);
+	}
 }
 
 ir::Value EvalContext::connection_lhs(ast::AssignmentExpression const &assign)
@@ -1707,6 +1719,15 @@ public:
 		  queue(queue), netlist(netlist), settings(netlist.settings),
 		  mem_detect(netlist, settings, std::bind(&NetlistContext::should_dissolve, &netlist, std::placeholders::_1, nullptr), netlist.eval) {}
 
+	void emit_or_defer_diagnostic(const VariableChunk &chunk, slang::Diagnostic diag)
+	{
+		NetlistContext *driver_netlist = &netlist;
+		netlist.emit_or_defer_driver(chunk, nullptr,
+				[driver_netlist, diag = std::move(diag)](ir::Value) mutable {
+					driver_netlist->add_diag(std::move(diag));
+				});
+	}
+
 	void handle_comb_like_process(const ast::ProceduralBlockSymbol &symbol, const ast::Statement &body)
 	{
 		ProceduralContext procedure(netlist, ProcessTiming::implicit);
@@ -1718,6 +1739,9 @@ public:
 		VariableBits direct_bits;
 		VariableBits latched_bits;
 		ir::Value direct_rvalue;
+		bool always_comb =
+				symbol.procedureKind == ast::ProceduralBlockKind::AlwaysComb;
+		const ast::Symbol *attr_source = &symbol;
 
 		for (auto driven_bit : all_driven) {
 			// `procedure.state.visible_assignments` has the variable's
@@ -1764,29 +1788,48 @@ public:
 			// Some path reaches the end without an assignment: capture the
 			// assigned value on paths where an assignment happened, and hold
 			// the old value otherwise.
-			AttributeGuard guard(netlist);
-			transfer_attrs(netlist, symbol, guard);
-			netlist.add_dlatch(netlist.backend->new_id("dlatch"),
-					procedure.assign_enable(driven_bit), driven_value,
-					netlist.convert_static(VariableBits(driven_bit)), true);
 			netlist.driven_variables.insert(driven_bit);
 			netlist.register_driven_variables.insert(driven_bit);
 			latched_bits.append(driven_bit);
 		}
 
-		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysComb &&
-				!latched_bits.empty()) {
-			for (auto chunk : latched_bits.chunks()) {
-				auto &diag = netlist.add_diag(diag::LatchInferredAlwaysComb, symbol.location);
+		NetlistContext *driver_netlist = &netlist;
+		for (auto chunk : latched_bits.chunks()) {
+			ir::Value values, enables;
+			for (uint64_t i = 0; i < chunk.length; i++) {
+				VariableBit bit = chunk[i];
+				const auto &driven_map = procedure.old_observable.count(bit)
+						? procedure.state.secondary_assignments
+						: procedure.state.visible_assignments;
+				const ir::Net *found = driven_map.find(bit);
+				assert_invariant(found);
+				values.append(*found);
+				enables.append(procedure.assign_enable(bit));
+			}
+			netlist.emit_or_defer_driver(chunk, attr_source,
+					[driver_netlist, values = std::move(values),
+							enables = std::move(enables)](ir::Value target) mutable {
+						for (uint64_t i = 0; i < values.width(); i++) {
+							driver_netlist->add_dlatch(
+									driver_netlist->backend->new_id("dlatch"),
+									enables.extract(i, 1).as_net(),
+									values.extract(i, 1),
+									target.extract(i, 1), true);
+						}
+					});
+			if (always_comb) {
+				slang::Diagnostic diag(diag::LatchInferredAlwaysComb, symbol.location);
 				diag << chunk.text();
+				emit_or_defer_diagnostic(chunk, std::move(diag));
 			}
 		}
 
 		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysLatch &&
 				!direct_bits.empty()) {
 			for (auto chunk : direct_bits.chunks()) {
-				auto &diag = netlist.add_diag(diag::LatchNotInferred, symbol.location);
+				slang::Diagnostic diag(diag::LatchNotInferred, symbol.location);
 				diag << chunk.text();
+				emit_or_defer_diagnostic(chunk, std::move(diag));
 			}
 		}
 
@@ -1880,13 +1923,11 @@ public:
 			driven.append(sync_branch.all_driven());
 			driven.sort_and_unify();
 
+			const ast::Symbol *attr_source = &symbol;
+			NetlistContext *driver_netlist = &netlist;
 			for (VariableChunk driven_chunk : driven.chunks()) {
 				const ast::Type *type = &driven_chunk.variable.get_symbol()->getType();
 				ir::Value assigned = sync_branch.state.evaluate(netlist, driven_chunk);
-
-				AttributeGuard guard(netlist);
-				transfer_attrs(netlist, symbol, guard);
-
 				if (aloads.empty()) {
 					for (auto [named_chunk, name] : generate_subfield_names(driven_chunk, type)) {
 						assert_invariant(named_chunk.variable.get_symbol() != nullptr);
@@ -1897,21 +1938,22 @@ public:
 							if (clock.iffCondition)
 								netlist.add_diag(diag::IffUnsupported, clock.iffCondition->sourceRange);
 
-							netlist.add_dual_edge_aldff(base_name,
-														timing.triggers[0].signal,
-														Trit::S0,
-														assigned.extract(named_chunk.base - driven_chunk.base, named_chunk.bitwidth()),
-														netlist.convert_static(named_chunk),
-														ir::Net(Trit::Sx).repeat(named_chunk.bitwidth()),
-														true);
+							ir::Net clk = timing.triggers[0].signal;
+							ir::Value d = assigned.extract(named_chunk.base - driven_chunk.base, named_chunk.bitwidth());
+							ir::Value ad = ir::Net(Trit::Sx).repeat(named_chunk.bitwidth());
+							netlist.emit_or_defer_driver(named_chunk, attr_source,
+									[driver_netlist, base_name, clk, d = std::move(d), ad](ir::Value q) mutable {
+										driver_netlist->add_dual_edge_aldff(base_name, clk, Trit::S0, d, q, ad, true);
+									});
 						} else {
-							netlist.add_dffe(base_name,
-											timing.triggers[0].signal,
-											event_guard,
-											assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth()),
-											netlist.convert_static(named_chunk),
-											timing.triggers[0].edge_polarity,
-											true);
+							ir::Net clk = timing.triggers[0].signal;
+							ir::Net en = event_guard;
+							ir::Value d = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
+							bool clk_polarity = timing.triggers[0].edge_polarity;
+							netlist.emit_or_defer_driver(named_chunk, attr_source,
+									[driver_netlist, base_name, clk, en, d = std::move(d), clk_polarity](ir::Value q) mutable {
+										driver_netlist->add_dffe(base_name, clk, en, d, q, clk_polarity, true);
+									});
 						}
 					}
 				} else if (aloads.size() == 1) {
@@ -1938,35 +1980,43 @@ public:
 								if (clock.iffCondition)
 									netlist.add_diag(diag::IffUnsupported, clock.iffCondition->sourceRange);
 
-								netlist.add_dual_edge_aldff(base_name,
-															timing.triggers[0].signal,
-															aloads[0].trigger,
-															assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth()),
-															netlist.convert_static(named_chunk),
-															aloads[0].values.evaluate(netlist, named_chunk),
-															aloads[0].trigger_polarity);
+								ir::Net clk = timing.triggers[0].signal;
+								ir::Net aload = aloads[0].trigger;
+								ir::Value d = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
+								ir::Value ad = aloads[0].values.evaluate(netlist, named_chunk);
+								bool aload_polarity = aloads[0].trigger_polarity;
+								netlist.emit_or_defer_driver(named_chunk, attr_source,
+										[driver_netlist, base_name, clk, aload, d = std::move(d), ad = std::move(ad),
+												aload_polarity](ir::Value q) mutable {
+											driver_netlist->add_dual_edge_aldff(base_name, clk, aload, d, q, ad, aload_polarity);
+										});
 							} else {
+								ir::Net clk = timing.triggers[0].signal;
+								ir::Net en = event_guard;
+								ir::Net aload = aloads[0].trigger;
 								ir::Value next_value = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
-
-								netlist.add_aldffe(base_name,
-												  timing.triggers[0].signal,
-												  event_guard,
-												  aloads[0].trigger,
-												  next_value,
-												  netlist.convert_static(named_chunk),
-												  aloads[0].values.evaluate(netlist, named_chunk),
-												  timing.triggers[0].edge_polarity,
-												  /* en_polarity */ true,
-												  aloads[0].trigger_polarity);
+								ir::Value ad = aloads[0].values.evaluate(netlist, named_chunk);
+								bool clk_polarity = timing.triggers[0].edge_polarity;
+								bool aload_polarity = aloads[0].trigger_polarity;
+								netlist.emit_or_defer_driver(named_chunk, attr_source,
+										[driver_netlist, base_name, clk, en, aload, next_value = std::move(next_value),
+												ad = std::move(ad), clk_polarity, aload_polarity](ir::Value q) mutable {
+											driver_netlist->add_aldffe(base_name, clk, en, aload, next_value, q, ad,
+													clk_polarity, /* en_polarity */ true, aload_polarity);
+										});
 							}
 						}
 					}
 
 					if (!dffe_q.empty()) {
 						for (auto driven_chunk2 : dffe_q.chunks()) {
-							auto &diag = netlist.add_diag(diag::MissingAload, aloads[0].ast_node->sourceRange);
-							diag << netlist.id(*driven_chunk2.variable.get_symbol()) + driven_chunk2.slice_text();
+							slang::Diagnostic diag(diag::MissingAload,
+									aloads[0].ast_node->sourceRange.start());
+							diag << aloads[0].ast_node->sourceRange;
+							diag << netlist.id(*driven_chunk2.variable.get_symbol()) +
+									driven_chunk2.slice_text();
 							diag.addNote(diag::NoteDuplicateEdgeSense, timed.timing.sourceRange);
+							emit_or_defer_diagnostic(driven_chunk2, std::move(diag));
 						}
 
 						for (auto driven_chunk2 : dffe_q.chunks())
@@ -1976,13 +2026,16 @@ public:
 							std::string base_name = "$driver$"s + netlist.unescaped_id(*symbol) + name;
 
 							bool has_event_guard = !(is_net_def(event_guard) && event_guard == Trit::S1);
-							netlist.add_dffe(base_name,
-											 timing.triggers[0].signal,
-											 has_event_guard ? timing.background_enable : aloads[0].trigger,
-											 assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth()),
-											 netlist.convert_static(named_chunk),
-											 timing.triggers[0].edge_polarity,
-											 has_event_guard ? true : !aloads[0].trigger_polarity);
+							ir::Net clk = timing.triggers[0].signal;
+							ir::Net en = has_event_guard ? timing.background_enable : aloads[0].trigger;
+							ir::Value d = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
+							bool clk_polarity = timing.triggers[0].edge_polarity;
+							bool en_polarity = has_event_guard ? true : !aloads[0].trigger_polarity;
+							netlist.emit_or_defer_driver(named_chunk, attr_source,
+									[driver_netlist, base_name, clk, en, d = std::move(d), clk_polarity,
+											en_polarity](ir::Value q) mutable {
+										driver_netlist->add_dffe(base_name, clk, en, d, q, clk_polarity, en_polarity);
+									});
 						}
 					}
 				} else if (aloads.size() == 2) {
@@ -2050,7 +2103,7 @@ public:
 						} else {
 							std::string vbit_name = vbit.text();
 
-							auto &diag = netlist.add_diag(diag::FailedSetResetInference, symbol.location);
+							slang::Diagnostic diag(diag::FailedSetResetInference, symbol.location);
 							diag << vbit_name;
 							if (branch1 == None) {
 								auto &note = diag.addNote(diag::NoteMissingAsynchronousAssign, aloads[0].ast_node->sourceRange);
@@ -2069,6 +2122,8 @@ public:
 							}
 
 							diag.addNote(diag::NoteSynchronousBranchAssign, sync_body.sourceRange) << vbit_name;
+							VariableChunk vbit_chunk{vbit.variable, vbit.offset, 1};
+							emit_or_defer_diagnostic(vbit_chunk, std::move(diag));
 
 							// Bits for which inference fails are ignored
 							sr_pair.push_back({});
@@ -2089,18 +2144,24 @@ public:
 								assert_invariant(named_chunk.variable.get_symbol() != nullptr);
 								auto symbol = named_chunk.variable.get_symbol();
 								std::string base_name = "$driver$"s + netlist.unescaped_id(*symbol) + name;
-								netlist.add_dffsre(base_name,
-											   timing.triggers[0].signal,
-											   event_guard,
-											   sr.set_aload->trigger,
-											   sr.reset_aload->trigger,
-											   assigned.extract(named_chunk.base - driven_chunk.base,
-													   named_chunk.bitwidth()),
-											   netlist.convert_static(named_chunk),
-											   timing.triggers[0].edge_polarity,
-											   sr.set_aload->trigger_polarity,
-											   sr.reset_aload->trigger_polarity,
-											   sr.set_over_reset);
+								ir::Net clk = timing.triggers[0].signal;
+								ir::Net en = event_guard;
+								ir::Net set = sr.set_aload->trigger;
+								ir::Net clear = sr.reset_aload->trigger;
+								ir::Value d = assigned.extract(named_chunk.base - driven_chunk.base,
+										named_chunk.bitwidth());
+								bool clk_polarity = timing.triggers[0].edge_polarity;
+								bool set_polarity = sr.set_aload->trigger_polarity;
+								bool clear_polarity = sr.reset_aload->trigger_polarity;
+								bool set_over_reset = sr.set_over_reset;
+								netlist.emit_or_defer_driver(named_chunk, attr_source,
+										[driver_netlist, base_name, clk, en, set, clear, d = std::move(d),
+												clk_polarity, set_polarity, clear_polarity,
+												set_over_reset](ir::Value q) mutable {
+											driver_netlist->add_dffsre(base_name, clk, en, set, clear, d, q,
+													clk_polarity, set_polarity, clear_polarity,
+													set_over_reset);
+										});
 							}
 						}
 
@@ -2743,6 +2804,14 @@ public:
 			std::string kind{ast::toString(sym.kind)};
 			log_debug("Adding %s (%s)\n", netlist.id(sym).c_str(), kind.c_str());
 
+			if (netlist.is_deferred_symbol(sym)) {
+				// Preserve declaration-order variable numbering without
+				// materializing a signal.
+				if (ast::VariableSymbol::isKind(sym.kind) &&
+						sym.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Static)
+					netlist.variables.from_symbol(&sym);
+				return;
+			}
 			if (netlist.is_inferred_memory(sym)) {
 				AttributeGuard guard(netlist);
 #ifndef SLANG_NO_YOSYS
@@ -3815,12 +3884,93 @@ bool NetlistContext::check_hier_ref(const ast::ValueSymbol &symbol, slang::Sourc
 	return true;
 }
 
+bool NetlistContext::is_deferred_symbol(const ast::ValueSymbol &symbol) const
+{
+	if (detected_memories.count(&symbol))
+		return false;
+	if (!ast::VariableSymbol::isKind(symbol.kind))
+		return false;
+
+	const auto &var = symbol.as<ast::VariableSymbol>();
+	if (var.lifetime != ast::VariableLifetime::Static)
+		return false;
+	if (var.kind == ast::SymbolKind::FormalArgument)
+		return true;
+
+	// Static variables declared inside a subroutine (implicit return value,
+	// static locals) are only observable through their signal if something
+	// reads it explicitly outside the inlined call evaluation.
+	for (const ast::Scope *scope = var.getParentScope(); scope;
+			scope = scope->asSymbol().getParentScope()) {
+		const ast::Symbol &parent = scope->asSymbol();
+		if (parent.kind == ast::SymbolKind::Subroutine)
+			return true;
+		if (parent.kind == ast::SymbolKind::InstanceBody)
+			return false;
+	}
+	return false;
+}
+
+void NetlistContext::emit_or_defer_driver(const VariableChunk &chunk,
+		const ast::Symbol *attr_source, DeferredDriverFn emit)
+{
+	if (chunk.variable.kind == Variable::Static && chunk.variable.get_symbol() &&
+			is_deferred_symbol(*chunk.variable.get_symbol()) &&
+			!wire_cache.count(chunk.variable.get_symbol())) {
+		auto wrapped = [this, attr_source, emit = std::move(emit)](ir::Value target) mutable {
+			if (attr_source) {
+				AttributeGuard guard(*this);
+				transfer_attrs(*this, *attr_source, guard);
+				emit(std::move(target));
+			} else {
+				emit(std::move(target));
+			}
+		};
+		deferred_drivers[chunk.variable.get_symbol()].push_back(
+				{chunk.base, chunk.length, std::move(wrapped)});
+		return;
+	}
+
+	ir::Value target = convert_static(VariableBits(chunk));
+	if (attr_source) {
+		AttributeGuard guard(*this);
+		transfer_attrs(*this, *attr_source, guard);
+		emit(std::move(target));
+	} else {
+		emit(std::move(target));
+	}
+}
+
+void NetlistContext::flush_deferred_drivers(const ast::Symbol *symbol, ir::Value signal)
+{
+	auto it = deferred_drivers.find(symbol);
+	if (it == deferred_drivers.end())
+		return;
+	auto drivers = std::move(it->second);
+	deferred_drivers.erase(it);
+
+	for (auto &driver : drivers) {
+		ir::Value target = signal.extract((int)driver.base, (int)driver.length);
+		driver.emit(std::move(target));
+	}
+}
+
 const ir::Value &NetlistContext::wire(const ast::Symbol &symbol)
 {
 	auto it = wire_cache.find(&symbol);
-	if (it == wire_cache.end())
-		wire_missing(*this, symbol);
-	return it->second;
+	if (it != wire_cache.end())
+		return it->second;
+
+	if (ast::ValueSymbol::isKind(symbol.kind) &&
+			is_deferred_symbol(symbol.as<ast::ValueSymbol>())) {
+		// A reader prompted materialization of a deferred function-local
+		// static signal. Materialize the signal and any pending drivers.
+		ir::Value sig = add_wire(symbol.as<ast::ValueSymbol>());
+		flush_deferred_drivers(&symbol, sig);
+		return wire_cache.at(&symbol);
+	}
+
+	wire_missing(*this, symbol);
 }
 
 ir::Value NetlistContext::convert_static(VariableBits bits)

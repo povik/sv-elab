@@ -1,0 +1,27 @@
+design -reset
+read_slang <<EOF
+module static_function_127_gate(input logic clk, output logic x_out);
+	function f1(input x1);
+		return x1;
+	endfunction
+
+	logic x;
+	always_ff @(posedge clk) begin x = 0; end
+	always_comb begin if (f1(x)) begin end end
+	always_ff @(posedge clk) x_out <= f1(x);
+endmodule
+EOF
+read_slang <<EOF
+module static_function_127_gold(input logic clk, output logic x_out);
+	logic x;
+	always_ff @(posedge clk) x <= 1'b0;
+	always_ff @(posedge clk) x_out <= x;
+endmodule
+EOF
+check -assert
+async2sync
+check -assert
+select -assert-count 2 static_function_127_gate/t:$dff
+equiv_make static_function_127_gold static_function_127_gate static_function_127_equiv
+equiv_induct static_function_127_equiv
+equiv_status -assert
