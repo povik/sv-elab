@@ -583,6 +583,10 @@ void ProceduralContext::record_assignment(
 		if (full_mask)
 			state.def_assigned.set(bit, {});
 
+		// The enables are only read when inferring latches
+		if (!comb_like_process)
+			continue;
+
 		ir::Net en = enabled;
 		if (!full_mask) {
 			ir::Net mask_bit = mask[i];
@@ -605,6 +609,14 @@ void ProceduralContext::record_secondary_assignment(
 		VariableBit bit = lvalue[i];
 		if (bit.variable.kind != Variable::Static)
 			continue;
+
+		// The values are only read under comb_like_process, where they form the
+		// secondary mux network. Elsewhere all that matters is that the bit has
+		// an entry, marking it as assigned.
+		if (!comb_like_process) {
+			state.secondary_assignments.set(bit, Trit::Sx);
+			continue;
+		}
 
 		ir::Value value(unmasked_rvalue[i]);
 		bool full_mask = mask[i] == Trit::S1;

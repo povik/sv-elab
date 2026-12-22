@@ -468,7 +468,10 @@ struct ProceduralState {
 	// Value of each bit as seen by the code on this path
 	VariableBitMap<ir::Net> visible_assignments;
 	// Static bits which may have been assigned, with the value made up of the
-	// assignments alone, X standing for anything else
+	// assignments alone, X standing for anything else. The stored value (as
+	// opposed to the presence of an entry, which marks the bit as may-assigned)
+	// only has meaning under comb_like_process, where it forms the secondary mux
+	// network, see handle_comb_like_process.
 	VariableBitMap<ir::Net> secondary_assignments;
 	// Static bits which have been assigned on every path leading here
 	VariableBitSet def_assigned;
