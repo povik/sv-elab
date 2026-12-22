@@ -1,0 +1,12 @@
+# Lowering time of a long unrolled loop of conditional writes; the test runner
+# enforces a timeout
+read_slang <<EOT
+module unrolled_writes #(parameter N = 2048)
+		(input logic clk, input logic [N-1:0] en, input logic [31:0] d,
+		 output logic [32*N-1:0] r);
+	always_ff @(posedge clk)
+		for (int i = 0; i < N; i++)
+			if (en[i])
+				r[i*32 +: 32] <= d;
+endmodule
+EOT

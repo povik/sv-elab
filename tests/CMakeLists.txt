@@ -31,6 +31,7 @@ set(ALL_TESTS
     unit/expression_attrs.ys
     unit/latch.ys
     unit/latch_addressing.ys
+    unit/perf_unrolled_writes.ys
     unit/selftests.tcl
     various/assign_mixing.ys
     various/assignment_pattern_lhs.ys
@@ -101,3 +102,5 @@ foreach(test_script ${ALL_TESTS})
             ${YOSYS_BINDIR}/yosys -m $<TARGET_FILE:yosys-slang> ${test_fullpath}
     )
 endforeach()
+
+set_tests_properties(unit/perf_unrolled_writes.ys PROPERTIES TIMEOUT 60)

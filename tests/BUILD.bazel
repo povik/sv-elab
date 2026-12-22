@@ -42,6 +42,12 @@ _VARIOUS_DATA = glob([
 ]
 
 yosys_test(
+    name = "unit_perf_unrolled_writes",
+    timeout = "short",
+    script = "unit/perf_unrolled_writes.ys",
+)
+
+yosys_test(
     name = "unit_selftests",
     script = "unit/selftests.tcl",
     data = _UNIT_DATA,
