@@ -451,14 +451,8 @@ void ProceduralState::set(VariableBits lhs, ir::Value value)
 {
 	assert_invariant(lhs.bitwidth() == (uint64_t)value.size());
 
-	for (uint64_t i = 0; i < lhs.bitwidth(); i++) {
-		VariableBit bit = lhs[i];
-
-		if (visible_assignments.count(bit) && visible_assignments.at(bit) == value[i])
-			continue;
-
-		visible_assignments[bit] = value[i];
-	}
+	for (uint64_t i = 0; i < lhs.bitwidth(); i++)
+		visible_assignments.set(lhs[i], value[i]);
 }
 
 ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableBits vbits)
@@ -470,8 +464,8 @@ ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableBits vbits)
 	for (auto vbit : vbits) {
 		if (vbit.variable.kind == Variable::Dummy) {
 			ret.append(Trit::Sx);
-		} else if (visible_assignments.count(vbit)) {
-			ret.append(visible_assignments.at(vbit));
+		} else if (const ir::Net *found = visible_assignments.find(vbit)) {
+			ret.append(*found);
 		} else {
 			assert_invariant(vbit.variable.kind == Variable::Static);
 			ret.append(netlist.wire(*vbit.variable.get_symbol())[(int)vbit.offset]);
@@ -487,8 +481,10 @@ ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableChunk vchun
 
 	ir::Value ret;
 	for (uint64_t i = 0; i < vchunk.bitwidth(); i++) {
-		if (visible_assignments.count(vchunk[i])) {
-			ret.append(visible_assignments.at(vchunk[i]));
+		if (vchunk.variable.kind == Variable::Dummy) {
+			ret.append(Trit::Sx);
+		} else if (const ir::Net *found = visible_assignments.find(vchunk[i])) {
+			ret.append(*found);
 		} else {
 			assert_invariant(vchunk.variable.kind == Variable::Static);
 			ret.append(netlist.wire(*vchunk.variable.get_symbol())[(int)(vchunk.base + i)]);
@@ -1750,16 +1746,12 @@ public:
 			// through the primary network. It may have side fanouts
 			// keeping it live through synthesis even when not chosen to
 			// drive the final value.
-			ir::Value driven_value;
-			if (procedure.old_observable.count(driven_bit)) {
-				auto it = procedure.state.secondary_assignments.find(driven_bit);
-				assert_invariant(it != procedure.state.secondary_assignments.end());
-				driven_value = ir::Value(it->second);
-			} else {
-				driven_value = ir::Value(
-						procedure.state.visible_assignments.at(driven_bit));
-			}
-
+			const auto &driven_map = procedure.old_observable.count(driven_bit)
+											 ? procedure.state.secondary_assignments
+											 : procedure.state.visible_assignments;
+			const ir::Net *found = driven_map.find(driven_bit);
+			assert_invariant(found);
+			ir::Value driven_value(*found);
 			if (procedure.def_assigned(driven_bit)) {
 				direct_bits.append(driven_bit);
 				direct_rvalue.append(driven_value);
@@ -1917,7 +1909,7 @@ public:
 					for (uint64_t i = 0; i < driven_chunk.bitwidth(); i++) {
 						// Is this variable bit assigned to from the async branch?
 						// Depending on this we either use $aldff or $dffe to drive it
-						if (aloads[0].values.visible_assignments.count(driven_chunk[i]))
+						if (aloads[0].values.visible_assignments.contains(driven_chunk[i]))
 							aldff_q.append(driven_chunk[i]);
 						else
 							dffe_q.append(driven_chunk[i]);
@@ -2021,16 +2013,15 @@ public:
 						};
 
 						auto resolve_effect = [&](Aload &aload) -> AloadBranchEffect {
-							auto &final_assignment = aload.values.visible_assignments;
-							auto found = final_assignment.find(vbit);
+							const ir::Net *found = aload.values.visible_assignments.find(vbit);
 
-							if (found == final_assignment.end()) {
+							if (!found) {
 								return None;
-							} else if (found->second == Trit::S1) {
+							} else if (*found == Trit::S1) {
 								return One;
-							} else if (found->second == Trit::S0) {
+							} else if (*found == Trit::S0) {
 								return Zero;
-							} else if (found->second == Trit::Sx) {
+							} else if (*found == Trit::Sx) {
 								return Undef;
 							}
 

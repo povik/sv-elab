@@ -7,6 +7,7 @@
 // clang-format off
 #pragma once
 #include <variant>
+#include <vector>
 #include <memory>
 #include <limits>
 #include <cassert>
@@ -19,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include "ir.h"
+#include "persistent_map.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Scope.h"
 #include "slang/ast/SemanticFacts.h"
@@ -383,14 +385,67 @@ public:
 	// Stands in for bits which do not exist
 	Variable dummy(uint64_t width);
 
+	// The bit with the given number
+	VariableBit bit(uint64_t number) const;
+
 private:
 	using Key = std::tuple<int, const void *, uint64_t>;
 
 	Variable number(Variable variable, const Key &key);
 
 	hashlib::dict<Key, uint64_t> bases;
+	// In the order of numbering
+	std::vector<Variable> numbered;
 	uint64_t end = 0;
 };
+
+// A map from variable bits to values, to hold the state of a procedural path.
+//
+// It behaves as an ordinary map with value semantics. Copying takes constant
+// time, and the cost of comparing copies of a map, as well as the memory they
+// take up, grow with what was written since copying, not with their size.
+template<typename V>
+class VariableBitMap
+{
+public:
+	explicit VariableBitMap(const VariableIndex &index) : index(&index) {}
+
+	// The returned pointer is valid until the map is next modified
+	const V *find(const VariableBit &bit) const { return map.find(number(bit)); }
+	bool contains(const VariableBit &bit) const { return find(bit) != nullptr; }
+	void set(const VariableBit &bit, V value) { map.set(number(bit), std::move(value)); }
+	void erase(const VariableBit &bit) { map.erase(number(bit)); }
+
+	// All bits with an entry, in `VariableBit` order
+	std::vector<VariableBit> keys() const
+	{
+		std::vector<VariableBit> ret;
+		map.for_each([&](uint64_t number, const V &) { ret.push_back(index->bit(number)); });
+		return ret;
+	}
+
+	// The bits whose entry is not the same in all of `maps`, be it in presence or
+	// in value, in `VariableBit` order. The maps must be of the same netlist.
+	static std::vector<VariableBit> differences(const std::vector<const VariableBitMap *> &maps)
+	{
+		std::vector<const PersistentMap<V> *> underlying;
+		for (auto other : maps)
+			underlying.push_back(&other->map);
+
+		std::vector<VariableBit> ret;
+		PersistentMap<V>::for_each_difference(underlying,
+				[&](uint64_t number) { ret.push_back(maps.front()->index->bit(number)); });
+		return ret;
+	}
+
+private:
+	static uint64_t number(const VariableBit &bit) { return bit.variable.base() + bit.offset; }
+
+	const VariableIndex *index;
+	PersistentMap<V> map;
+};
+
+using VariableBitSet = VariableBitMap<std::monostate>;
 
 struct CFGPathPredicate {
 	using Ptr = std::shared_ptr<const CFGPathPredicate>;
@@ -408,32 +463,26 @@ struct CFGPathPredicate {
 };
 
 struct ProceduralState {
-	using Map = hashlib::dict<VariableBit, ir::Net>;
-
 	NetlistContext &netlist;
 	CFGPathPredicate::Ptr predicate;
-	Map visible_assignments;
-	Map secondary_assignments;
-	hashlib::pool<VariableBit> may_assigned;
-	hashlib::pool<VariableBit> def_assigned;
+	// Value of each bit as seen by the code on this path
+	VariableBitMap<ir::Net> visible_assignments;
+	// Static bits which may have been assigned, with the value made up of the
+	// assignments alone, X standing for anything else
+	VariableBitMap<ir::Net> secondary_assignments;
+	// Static bits which have been assigned on every path leading here
+	VariableBitSet def_assigned;
 
 	explicit ProceduralState(NetlistContext &netlist);
 	ProceduralState(const ProceduralState &) = delete;
 	ProceduralState &operator=(const ProceduralState &) = delete;
-	ProceduralState(ProceduralState &&other)
-		: netlist(other.netlist), predicate(std::move(other.predicate)),
-		  visible_assignments(std::move(other.visible_assignments)),
-		  secondary_assignments(std::move(other.secondary_assignments)),
-		  may_assigned(std::move(other.may_assigned)),
-		  def_assigned(std::move(other.def_assigned))
-	{}
+	ProceduralState(ProceduralState &&other) = default;
 	ProceduralState &operator=(ProceduralState &&other)
 	{
 		assert(&netlist == &other.netlist);
 		predicate = std::move(other.predicate);
 		visible_assignments = std::move(other.visible_assignments);
 		secondary_assignments = std::move(other.secondary_assignments);
-		may_assigned = std::move(other.may_assigned);
 		def_assigned = std::move(other.def_assigned);
 		return *this;
 	}
@@ -662,12 +711,12 @@ public:
 
 	bool may_assigned(const VariableBit &bit) const
 	{
-		return state.may_assigned.count(bit);
+		return state.secondary_assignments.contains(bit);
 	}
 
 	bool def_assigned(const VariableBit &bit) const
 	{
-		return state.def_assigned.count(bit);
+		return state.def_assigned.contains(bit);
 	}
 
 	ir::Net placeholder(const VariableBit &bit);
@@ -1167,6 +1216,7 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 
 	// Initial variable state
 	hashlib::dict<VariableBit, Trit> initial_state;
+
 
 	// Flag to disable elaboration; we set this when `scopes_remap` is
 	// incomplete due to prior errors

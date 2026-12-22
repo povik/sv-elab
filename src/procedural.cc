@@ -143,7 +143,8 @@ CFGPathPredicate::Ptr CFGPathPredicate::unreachable()
 }
 
 ProceduralState::ProceduralState(NetlistContext &netlist)
-	: netlist(netlist), predicate(CFGPathPredicate::root())
+	: netlist(netlist), predicate(CFGPathPredicate::root()), visible_assignments(netlist.variables),
+	  secondary_assignments(netlist.variables), def_assigned(netlist.variables)
 {}
 
 ProceduralState ProceduralState::clone() const
@@ -152,7 +153,6 @@ ProceduralState ProceduralState::clone() const
 	ret.predicate = predicate;
 	ret.visible_assignments = visible_assignments;
 	ret.secondary_assignments = secondary_assignments;
-	ret.may_assigned = may_assigned;
 	ret.def_assigned = def_assigned;
 	return ret;
 }
@@ -214,19 +214,11 @@ void ProceduralContext::inherit_state(ProceduralContext &other)
 
 VariableBits ProceduralContext::all_driven()
 {
-	VariableBits all_driven;
-	for (auto pair : state.visible_assignments) {
-		all_driven.append(pair.first);
-	}
-
-	all_driven.sort_and_unify();
-
-	VariableBits all_driven_filtered;
-	for (auto chunk : all_driven.chunks())
-		if (chunk.variable.kind == Variable::Static)
-			all_driven_filtered.append(VariableBits(chunk));
-
-	return all_driven_filtered;
+	VariableBits driven;
+	for (auto bit : state.visible_assignments.keys())
+		if (bit.variable.kind == Variable::Static)
+			driven.append(bit);
+	return driven;
 }
 
 ir::Net ProceduralContext::case_enable()
@@ -587,10 +579,9 @@ void ProceduralContext::record_assignment(
 		if (bit.variable.kind != Variable::Static)
 			continue;
 
-		state.may_assigned.insert(bit);
 		bool full_mask = mask[i] == Trit::S1;
 		if (full_mask)
-			state.def_assigned.insert(bit);
+			state.def_assigned.set(bit, {});
 
 		ir::Net en = enabled;
 		if (!full_mask) {
@@ -618,11 +609,11 @@ void ProceduralContext::record_secondary_assignment(
 		ir::Value value(unmasked_rvalue[i]);
 		bool full_mask = mask[i] == Trit::S1;
 		if (!full_mask) {
-			auto it = state.secondary_assignments.find(bit);
-			ir::Net old = it != state.secondary_assignments.end() ? it->second : ir::Net(Trit::Sx);
+			const ir::Net *found = state.secondary_assignments.find(bit);
+			ir::Net old = found ? *found : ir::Net(Trit::Sx);
 			value = netlist.Bwmux(ir::Value(old), value, ir::Value(mask[i]));
 		}
-		state.secondary_assignments[bit] = value.as_net();
+		state.secondary_assignments.set(bit, value.as_net());
 	}
 }
 
@@ -633,7 +624,7 @@ void ProceduralContext::materialize_placeholders(const VariableBits &bits)
 	// static signal itself.
 	for (uint64_t i = 0; i < bits.bitwidth(); i++) {
 		VariableBit bit = bits[i];
-		if (bit.variable.kind == Variable::Static && !state.visible_assignments.count(bit))
+		if (bit.variable.kind == Variable::Static && !state.visible_assignments.contains(bit))
 			state.set(VariableBits(bit), placeholder(bit));
 	}
 }
@@ -773,12 +764,6 @@ void CFGJoinStaging::finalize()
 		return;
 	}
 
-	VariableBits updated;
-	for (auto &edge : inedges)
-		for (auto &entry : edge.visible_assignments)
-			updated.append(entry.first);
-	updated.sort_and_unify();
-
 	assert_invariant(base_predicate != nullptr);
 
 	// TODO: cache storage could later be moved onto CFGPathPredicate itself
@@ -822,109 +807,77 @@ void CFGJoinStaging::finalize()
 				netlist.LogicAnd(base_predicate->enable, local_enable));
 	}
 
-	auto edge_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
-		if (auto it = edge.visible_assignments.find(bit); it != edge.visible_assignments.end())
-			return it->second;
-		if (bit.variable.kind == Variable::Static)
-			return context.placeholder(bit);
-		return Trit::Sx;
-	};
+	// Merges one of the value maps of the inedges into `result`, calling on
+	// `missing` for the value of bits an edge has no entry for. Only the bits on
+	// which the maps differ need any work, the rest is carried over from the
+	// first edge.
+	auto merge = [&](VariableBitMap<ir::Net> ProceduralState::*map, auto &&missing) {
+		std::vector<const VariableBitMap<ir::Net> *> maps;
+		for (auto &edge : inedges)
+			maps.push_back(&(edge.*map));
 
-	VariableBits muxed;
-	for (auto bit : updated) {
-		ir::Net value = edge_value(inedges[0], bit);
-		bool same = true;
-		for (size_t i = 1; i < inedges.size(); i++) {
-			if (edge_value(inedges[i], bit) != value) {
-				same = false;
-				break;
+		auto edge_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
+			if (const ir::Net *found = (edge.*map).find(bit))
+				return *found;
+			return missing(bit);
+		};
+
+		result.*map = inedges[0].*map;
+
+		VariableBits muxed;
+		for (auto bit : VariableBitMap<ir::Net>::differences(maps)) {
+			ir::Net value = edge_value(inedges[0], bit);
+			bool same = true;
+			for (size_t i = 1; i < inedges.size(); i++) {
+				if (edge_value(inedges[i], bit) != value) {
+					same = false;
+					break;
+				}
 			}
+			if (same)
+				(result.*map).set(bit, value);
+			else
+				muxed.append(bit);
 		}
-		if (same)
-			result.visible_assignments[bit] = value;
-		else
-			muxed.append(bit);
-	}
+
+		for (auto chunk : muxed.chunks()) {
+			std::vector<ir::Value> values;
+			for (auto &edge : inedges) {
+				ir::Value word;
+				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+					word.append(edge_value(edge, chunk[i]));
+				values.push_back(std::move(word));
+			}
+
+			ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
+
+			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+				(result.*map).set(chunk[i], merged[i]);
+		}
+	};
 
 	// Selects use only the path predicate conditions below the base predicate;
 	// its enable is factored into the result predicate. Materialized full
 	// enables are allowed to contain redundant gates for synthesis to clean up.
-	for (auto chunk : muxed.chunks()) {
-		std::vector<ir::Value> values;
-		for (auto &edge : inedges) {
-			ir::Value word;
-			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-				word.append(edge_value(edge, chunk[i]));
-			values.push_back(std::move(word));
-		}
-
-		ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
-
-		for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-			result.visible_assignments[chunk[i]] = merged[i];
-	}
-
-	// Join assignment coverage across accepted paths: may-assigned is unioned,
-	// def-assigned is intersected.
-	for (auto &edge : inedges)
-		for (auto bit : edge.may_assigned)
-			result.may_assigned.insert(bit);
-	for (auto bit : inedges[0].def_assigned)
-		result.def_assigned.insert(bit);
-	for (size_t i = 1; i < inedges.size(); i++) {
-		std::vector<VariableBit> drop;
-		for (auto bit : result.def_assigned)
-			if (!inedges[i].def_assigned.count(bit))
-				drop.push_back(bit);
-		for (auto bit : drop)
-			result.def_assigned.erase(bit);
-	}
-
-	// Merge the secondary assignment-only tree separately. Missing values on a
-	// path fall back to X, so this tree never structurally refers to background
-	// placeholders.
-	VariableBits secondary_updated;
-	for (auto &edge : inedges)
-		for (auto &entry : edge.secondary_assignments)
-			secondary_updated.append(entry.first);
-	secondary_updated.sort_and_unify();
-
-	auto secondary_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
-		if (auto it = edge.secondary_assignments.find(bit); it != edge.secondary_assignments.end())
-			return it->second;
+	merge(&ProceduralState::visible_assignments, [&](const VariableBit &bit) -> ir::Net {
+		if (bit.variable.kind == Variable::Static)
+			return context.placeholder(bit);
 		return Trit::Sx;
-	};
+	});
 
-	VariableBits secondary_muxed;
-	for (auto bit : secondary_updated) {
-		ir::Net value = secondary_value(inedges[0], bit);
-		bool same = true;
-		for (size_t i = 1; i < inedges.size(); i++) {
-			if (secondary_value(inedges[i], bit) != value) {
-				same = false;
-				break;
-			}
-		}
-		if (same)
-			result.secondary_assignments[bit] = value;
-		else
-			secondary_muxed.append(bit);
-	}
+	// The secondary assignment-only tree is merged separately. Missing values on
+	// a path fall back to X, so this tree never structurally refers to
+	// background placeholders.
+	merge(&ProceduralState::secondary_assignments,
+			[](const VariableBit &) -> ir::Net { return Trit::Sx; });
 
-	for (auto chunk : secondary_muxed.chunks()) {
-		std::vector<ir::Value> values;
-		for (auto &edge : inedges) {
-			ir::Value word;
-			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-				word.append(secondary_value(edge, chunk[i]));
-			values.push_back(std::move(word));
-		}
-
-		ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
-
-		for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-			result.secondary_assignments[chunk[i]] = merged[i];
-	}
+	// Def-assigned is intersected across accepted paths
+	std::vector<const VariableBitSet *> def_sets;
+	for (auto &edge : inedges)
+		def_sets.push_back(&edge.def_assigned);
+	result.def_assigned = inedges[0].def_assigned;
+	for (auto bit : VariableBitSet::differences(def_sets))
+		result.def_assigned.erase(bit);
 
 	context.state = std::move(result);
 }

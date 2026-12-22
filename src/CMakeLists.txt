@@ -30,6 +30,7 @@ add_library(yosys-slang ${LIBRARY_TYPE}
     initialization.cc
     lvalue.cc
     memory.h
+    persistent_map.h
     naming.cc
     procedural.cc
     slang_frontend.cc

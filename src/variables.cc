@@ -58,7 +58,16 @@ Variable VariableIndex::number(Variable var, const Key &key)
 	var.base_ = end;
 	end += width;
 	bases[key] = var.base_;
+	numbered.push_back(var);
 	return var;
+}
+
+VariableBit VariableIndex::bit(uint64_t number) const
+{
+	auto next = std::upper_bound(numbered.begin(), numbered.end(), number,
+			[](uint64_t number, const Variable &variable) { return number < variable.base(); });
+	const Variable &variable = *std::prev(next);
+	return {variable, number - variable.base()};
 }
 
 Variable::Variable() : kind(Invalid)
