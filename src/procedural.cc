@@ -324,7 +324,6 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 			case Variable::Invalid: continue;
 
 			case Variable::Local:
-			case Variable::EscapeFlag:
 				for (uint64_t i = 0; i < size; i++) {
 					initial_locals_state[chunk[i]] = rvalue[base + i].as_trit();
 				}
@@ -384,7 +383,6 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 			case Variable::Invalid: assert_invariant(false && "unreachable");
 
 			case Variable::Local:
-			case Variable::EscapeFlag:
 				for (uint64_t i = 0; i < size; i++) {
 					subed.append(initial_locals_state.at(chunk[i], Trit::Sx));
 				}

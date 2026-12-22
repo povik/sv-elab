@@ -512,9 +512,9 @@ Variable EvalContext::variable(const ast::ValueSymbol &symbol)
 {
 	if (ast::VariableSymbol::isKind(symbol.kind) &&
 			symbol.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Automatic) {
-		return Variable::from_symbol(&symbol, find_nest_level(symbol.getParentScope()));
+		return netlist.variables.from_symbol(&symbol, find_nest_level(symbol.getParentScope()));
 	} else {
-		return Variable::from_symbol(&symbol);
+		return netlist.variables.from_symbol(&symbol);
 	}
 }
 
@@ -537,14 +537,14 @@ VariableBits EvalContext::lhs(const ast::Expression &expr, bool silent)
 	if (!analyzed_lvalue) {
 		// Return dummy, diagnostic has been issued in analyze
 		// if `silent` is not true
-		return Variable::dummy(expr.type->getBitstreamWidth());
+		return netlist.variables.dummy(expr.type->getBitstreamWidth());
 	}
 
 	if (!analyzed_lvalue->is_static()) {
 		if (!silent) {
 			netlist.add_diag(diag::UnsupportedLhs, expr.sourceRange);
 		}
-		return Variable::dummy(expr.type->getBitstreamWidth());
+		return netlist.variables.dummy(expr.type->getBitstreamWidth());
 	}
 
 	VariableBits ret = analyzed_lvalue->evaluate_vbits();
@@ -560,7 +560,7 @@ void NetlistContext::register_driven(const VariableBits &vbits)
 
 void NetlistContext::register_driven(const ast::Symbol &symbol)
 {
-	register_driven(Variable::from_symbol(&symbol.as<ast::ValueSymbol>()));
+	register_driven(variables.from_symbol(&symbol.as<ast::ValueSymbol>()));
 }
 
 void NetlistContext::add_continuous_driver(VariableBits lhs, ir::Value rhs)
@@ -2158,7 +2158,7 @@ public:
 	void handle(const ast::NetSymbol &symbol)
 	{
 		if (symbol.getInitializer())
-			netlist.add_continuous_driver(Variable::from_symbol(&symbol),
+			netlist.add_continuous_driver(netlist.variables.from_symbol(&symbol),
 				netlist.eval(*symbol.getInitializer()));
 	}
 
@@ -2246,7 +2246,7 @@ public:
 			internal_signal = netlist.eval.lhs(*expr);
 		} else {
 			ast_invariant(port, ast::ValueSymbol::isKind(port.internalSymbol->kind));
-			internal_signal = Variable::from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
+			internal_signal = netlist.variables.from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
 		}
 		ast_invariant(port, internal_signal.bitwidth() == (uint64_t)connection.size());
 		ast_invariant(port, port.direction == ast::ArgumentDirection::In);
@@ -2263,7 +2263,7 @@ public:
 			internal_signal = netlist.eval.lhs(*expr);
 		} else {
 			ast_invariant(port, ast::ValueSymbol::isKind(port.internalSymbol->kind));
-			internal_signal = Variable::from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
+			internal_signal = netlist.variables.from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
 		}
 		assert_invariant(internal_signal.bitwidth() == connection.bitwidth());
 
@@ -2290,7 +2290,7 @@ public:
 			internal_signal = netlist.eval.lhs(*expr);
 		} else {
 			ast_invariant(port, ast::ValueSymbol::isKind(port.internalSymbol->kind));
-			internal_signal = Variable::from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
+			internal_signal = netlist.variables.from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
 		}
 		ast_invariant(port, internal_signal.bitwidth() == (uint64_t)connection.size());
 		ast_invariant(port, port.direction == ast::ArgumentDirection::Out);
@@ -2850,14 +2850,14 @@ public:
 				assert_invariant(w);
 				switch (port.direction) {
 				case ast::ArgumentDirection::In:
-					netlist.register_driven(Variable::from_symbol(&port));
+					netlist.register_driven(netlist.variables.from_symbol(&port));
 					w->port_input = true;
 					break;
 				case ast::ArgumentDirection::Out:
 					w->port_output = true;
 					break;
 				case ast::ArgumentDirection::InOut:
-					netlist.register_driven(Variable::from_symbol(&port));
+					netlist.register_driven(netlist.variables.from_symbol(&port));
 					w->port_input = true;
 					w->port_output = true;
 					break;
@@ -3502,6 +3502,11 @@ const ir::Value &NetlistContext::add_wire(const ast::ValueSymbol &symbol)
 	}
 
 	wire_cache[&symbol] = sig;
+	// Numbering static variables here orders them by declaration, rather than by
+	// their first use. Automatic variables are numbered at their nest level instead.
+	if (!ast::VariableSymbol::isKind(symbol.kind) ||
+			symbol.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Static)
+		variables.from_symbol(&symbol);
 	if (ast::NetSymbol::isKind(symbol.kind)) {
 		auto &net = symbol.as<ast::NetSymbol>();
 		if (is_special_net_type(net.netType)) {
@@ -3515,7 +3520,7 @@ void finalize_special_nets(NetlistContext &netlist)
 {
 #ifdef SLANG_NO_YOSYS
 	for (auto symbol : netlist.special_net_symbols) {
-		for (auto bit : VariableBits(Variable::from_symbol(symbol))) {
+		for (auto bit : VariableBits(netlist.variables.from_symbol(symbol))) {
 			ast::UnaryOperator op;
 			switch (symbol->netType.netKind) {
 			case ast::NetType::WAnd:
@@ -3536,7 +3541,7 @@ void finalize_special_nets(NetlistContext &netlist)
 	}
 #else
 	for (auto symbol : netlist.special_net_symbols) {
-		for (auto bit : VariableBits(Variable::from_symbol(symbol))) {
+		for (auto bit : VariableBits(netlist.variables.from_symbol(symbol))) {
 			switch (symbol->netType.netKind) {
 			case ast::NetType::WAnd:
 			case ast::NetType::TriAnd: {
@@ -3903,14 +3908,14 @@ void NetlistContext::prepare_interface_ports()
 				assert_invariant(w);
 				switch (port.direction) {
 				case ast::ArgumentDirection::In:
-					register_driven(Variable::from_symbol(&port));
+					register_driven(variables.from_symbol(&port));
 					w->port_input = true;
 					break;
 				case ast::ArgumentDirection::Out:
 					w->port_output = true;
 					break;
 				case ast::ArgumentDirection::InOut:
-					register_driven(Variable::from_symbol(&port));
+					register_driven(variables.from_symbol(&port));
 					w->port_input = true;
 					w->port_output = true;
 					break;
@@ -3924,7 +3929,7 @@ void NetlistContext::prepare_interface_ports()
 				switch (port.direction) {
 				case ast::ArgumentDirection::In:
 				case ast::ArgumentDirection::InOut:
-					register_driven(Variable::from_symbol(&port));
+					register_driven(variables.from_symbol(&port));
 					break;
 				case ast::ArgumentDirection::Ref:
 					add_diag(diag::RefUnsupported, port.location);

@@ -308,48 +308,44 @@ public:
 };
 // clang-format off
 
+// Variables are created by `VariableIndex`, which gives each one a range of bit
+// numbers. Variables, and their bits, are ordered by these numbers. Neither may
+// be compared across different netlists.
 class Variable {
 public:
 	enum Kind {
 		Static,
 		Local,
-		EscapeFlag,
 		Dummy,
 		Invalid
 	} kind;
-
-	static Variable from_symbol(const ast::ValueSymbol *symbol, int depth=-1);
-	static Variable escape_flag(int id);
-	static Variable dummy(uint64_t width);
 
 	Variable();
 	const ast::ValueSymbol *get_symbol() const;
 	uint64_t bitwidth() const;
 	explicit operator bool() const;
 
-	bool operator==(const Variable &other) const { return hash_label() == other.hash_label(); }
-	bool operator<(const Variable &other) const;
+	// Number of the first bit of this variable
+	uint64_t base() const { return base_; }
 
-	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const { h.eat(hash_label()); return h; }
+	bool operator==(const Variable &other) const { return base_ == other.base_; }
+	bool operator<(const Variable &other) const { return base_ < other.base_; }
+
+	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const { h.eat(base_); return h; }
 	std::string text() const;
 
 private:
 	union {
 		const ast::ValueSymbol *symbol;
 		uint64_t width;
-		int id;
 	};
 	int depth = 0;
-
-	Variable(enum Kind kind, const ast::ValueSymbol *symbol, int depth);
-	Variable(enum Kind kind, const ast::Statement *statement, int depth);
-	Variable(enum Kind kind, uint64_t width);
-
-	typedef std::tuple<int, void *, uint64_t> HashLabel;
-	HashLabel hash_label() const;
+	uint64_t base_ = std::numeric_limits<uint64_t>::max();
 
 public:
 	bool is_special_net();
+
+	friend class VariableIndex;
 };
 
 struct VariableBit
@@ -361,13 +357,7 @@ struct VariableBit
 	Label label() const { return std::make_tuple(variable, offset); }
 
 	bool operator==(const VariableBit &other) const { return label() == other.label(); }
-	bool operator<(const VariableBit &other) const
-	{
-		// Ordering distinct variables is expensive, so do it at most once
-		if (variable == other.variable)
-			return offset < other.offset;
-		return variable < other.variable;
-	}
+	bool operator<(const VariableBit &other) const { return label() < other.label(); }
 #if YS_HASHING_VERSION >= 1
 	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const
 	{
@@ -380,6 +370,26 @@ struct VariableBit
 
 	std::string index_text() const;
 	std::string text() const;
+};
+
+// Creates the variables of a netlist, returning the same variable whenever asked
+// for the same one again
+class VariableIndex {
+public:
+	// `depth` tells apart instances of an automatic variable, and is only to be
+	// passed for those
+	Variable from_symbol(const ast::ValueSymbol *symbol, int depth = -1);
+
+	// Stands in for bits which do not exist
+	Variable dummy(uint64_t width);
+
+private:
+	using Key = std::tuple<int, const void *, uint64_t>;
+
+	Variable number(Variable variable, const Key &key);
+
+	hashlib::dict<Key, uint64_t> bases;
+	uint64_t end = 0;
 };
 
 struct CFGPathPredicate {
@@ -1112,6 +1122,7 @@ struct SynthesisSettings {
 
 struct SynthesisSettings;
 struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
+	VariableIndex variables;
 	SynthesisSettings &settings;
 	ast::Compilation &compilation;
 	const slang::SourceManager &source_mgr();

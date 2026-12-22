@@ -141,7 +141,7 @@ void finalize_variable_initialization(NetlistContext &netlist)
 			ast_unreachable(symbol);
 		}
 
-		auto variable = Variable::from_symbol(&symbol);
+		auto variable = netlist.variables.from_symbol(&symbol);
 #ifndef SLANG_NO_YOSYS
 		if (netlist.is_inferred_memory(*variable_symbol)) {
 			// Nothing to do
