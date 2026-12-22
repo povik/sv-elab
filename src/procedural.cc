@@ -552,13 +552,13 @@ void ProceduralContext::assign_rvalue(
 
 ir::Net ProceduralContext::placeholder(const VariableBit &bit)
 {
-	if (auto it = placeholders.find(bit); it != placeholders.end())
-		return it->second;
-
-	ir::Value sig = netlist.add_placeholder_signal(1, "unassigned");
-	ir::Net ret = sig.as_net();
-	placeholders[bit] = ret;
-	return ret;
+	auto it = placeholders.find(bit.variable);
+	if (it == placeholders.end()) {
+		ir::Value sig = netlist.add_placeholder_signal(bit.variable.bitwidth(), "unassigned");
+		it = placeholders.emplace(bit.variable, sig).first;
+	}
+	placeholder_bits.insert(bit);
+	return std::as_const(it->second)[bit.offset];
 }
 
 ir::Net ProceduralContext::assign_enable(const VariableBit &bit)
@@ -574,29 +574,32 @@ void ProceduralContext::record_assignment(
 	if (state.known_unreachable())
 		return;
 
+	VariableBits static_bits;
+	ir::Value static_mask;
 	for (uint64_t i = 0; i < lvalue.bitwidth(); i++) {
 		VariableBit bit = lvalue[i];
 		if (bit.variable.kind != Variable::Static)
 			continue;
 
-		bool full_mask = mask[i] == Trit::S1;
-		if (full_mask)
+		if (mask[i] == Trit::S1)
 			state.def_assigned.set(bit, {});
-
-		// The enables are only read when inferring latches
-		if (!comb_like_process)
-			continue;
-
-		ir::Net en = enabled;
-		if (!full_mask) {
-			ir::Net mask_bit = mask[i];
-			en = netlist.LogicAnd(ir::Value(en), ir::Value(mask_bit));
-		}
-		if (auto it = assign_enables.find(bit); it != assign_enables.end())
-			it->second = netlist.LogicOr(ir::Value(it->second), ir::Value(en));
-		else
-			assign_enables[bit] = en;
+		static_bits.append(bit);
+		static_mask.append(mask[i]);
 	}
+
+	// The enables are only read when inferring latches
+	if (!comb_like_process || static_bits.empty())
+		return;
+
+	ir::Value previous;
+	for (auto bit : static_bits)
+		previous.append(assign_enable(bit));
+
+	ir::Value enables = netlist.Or(
+			previous, netlist.And(ir::Value(enabled).repeat(static_mask.size()), static_mask));
+
+	for (uint64_t i = 0; i < static_bits.bitwidth(); i++)
+		assign_enables[static_bits[i]] = std::as_const(enables)[i];
 }
 
 void ProceduralContext::record_secondary_assignment(
@@ -604,6 +607,10 @@ void ProceduralContext::record_secondary_assignment(
 {
 	if (state.known_unreachable())
 		return;
+
+	// Bits written under a mask, to be merged with what was assigned before
+	VariableBits masked_bits;
+	ir::Value previous, masked_rvalue, masked_mask;
 
 	for (uint64_t i = 0; i < lvalue.bitwidth(); i++) {
 		VariableBit bit = lvalue[i];
@@ -615,18 +622,23 @@ void ProceduralContext::record_secondary_assignment(
 		// an entry, marking it as assigned.
 		if (!comb_like_process) {
 			state.secondary_assignments.set(bit, Trit::Sx);
-			continue;
-		}
-
-		ir::Value value(unmasked_rvalue[i]);
-		bool full_mask = mask[i] == Trit::S1;
-		if (!full_mask) {
+		} else if (mask[i] == Trit::S1) {
+			state.secondary_assignments.set(bit, unmasked_rvalue[i]);
+		} else {
 			const ir::Net *found = state.secondary_assignments.find(bit);
-			ir::Net old = found ? *found : ir::Net(Trit::Sx);
-			value = netlist.Bwmux(ir::Value(old), value, ir::Value(mask[i]));
+			masked_bits.append(bit);
+			previous.append(found ? *found : ir::Net(Trit::Sx));
+			masked_rvalue.append(unmasked_rvalue[i]);
+			masked_mask.append(mask[i]);
 		}
-		state.secondary_assignments.set(bit, value.as_net());
 	}
+
+	if (masked_bits.empty())
+		return;
+
+	ir::Value merged = netlist.Bwmux(previous, masked_rvalue, masked_mask);
+	for (uint64_t i = 0; i < masked_bits.bitwidth(); i++)
+		state.secondary_assignments.set(masked_bits[i], std::as_const(merged)[i]);
 }
 
 void ProceduralContext::materialize_placeholders(const VariableBits &bits)
@@ -643,16 +655,25 @@ void ProceduralContext::materialize_placeholders(const VariableBits &bits)
 
 void ProceduralContext::finalize_placeholders()
 {
-	for (auto &[bit, placeholder_net] : placeholders) {
-		// The background placeholder stands for the old value only when that
-		// value can actually be observed on a reachable path. Otherwise it is
-		// a don't-care and must not reference the driven static signal.
-		ir::Value source = old_observable.count(bit) || !comb_like_process
-								   ? netlist.convert_static(VariableBits(bit))
-								   : ir::Value(ir::Net(Trit::Sx));
-		netlist.connect(ir::Value(placeholder_net), source);
+	for (auto &[variable, signal] : placeholders) {
+		ir::Value target, source;
+		for (uint64_t i = 0; i < variable.bitwidth(); i++) {
+			VariableBit bit{variable, i};
+			if (!placeholder_bits.count(bit))
+				continue;
+
+			// The background placeholder stands for the old value; see
+			// handle_comb_like_process for details.
+			target.append(std::as_const(signal)[i]);
+			if (old_observable.count(bit) || !comb_like_process)
+				source.append(netlist.convert_static(VariableBits(bit)));
+			else
+				source.append(Trit::Sx);
+		}
+		netlist.connect(target, source);
 	}
 	placeholders.clear();
+	placeholder_bits.clear();
 }
 
 UnrollLimitTracking::UnrollLimitTracking(NetlistContext &netlist, int limit, int call_depth_limit)

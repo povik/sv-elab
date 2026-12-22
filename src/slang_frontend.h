@@ -706,8 +706,10 @@ public:
 	// mux network.
 	hashlib::pool<VariableBit> old_observable;
 	// Background placeholders allocated on demand when path merging or masked
-	// assignment needs a value for an unassigned static bit.
-	hashlib::dict<VariableBit, ir::Net> placeholders;
+	// assignment needs a value for an unassigned static bit. There is one signal
+	// per variable, of which only the bits in `placeholder_bits` are in use.
+	hashlib::dict<Variable, ir::Value> placeholders;
+	hashlib::pool<VariableBit> placeholder_bits;
 	// Condition under which at least one explicit assignment to the bit
 	// happened; used as the latch enable.
 	hashlib::dict<VariableBit, ir::Net> assign_enables;
@@ -1053,6 +1055,10 @@ struct GraphBuilder {
 	ir::Net LogicAnd(ir::Value a, ir::Value b);
 	ir::Net LogicOr(ir::Value a, ir::Value b);
 	ir::Net LogicNot(ir::Value a);
+	// Bitwise operations which fold constants away bit by bit. The bits needing a
+	// gate share a single cell, adjacent bits with equal inputs a single bit of it.
+	ir::Value And(ir::Value a, ir::Value b);
+	ir::Value Or(ir::Value a, ir::Value b);
 	ir::Value Mux(ir::Value a, ir::Value b, ir::Net s);
 	ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s);
 	ir::Value Neg(ir::Value a, bool signed_);
@@ -1065,6 +1071,11 @@ struct GraphBuilder {
 	ir::Value OneHot0(ir::Value sig, uint64_t result_width);
 	ir::Value Clog2(ir::Value sig, uint64_t result_width);
 
+private:
+	ir::Value FoldedBitwise(
+			ast::BinaryOperator op, Trit identity, const ir::Value &a, const ir::Value &b);
+
+public:
 	void add_input(std::string_view name, ir::Value signal);
 	void add_output(std::string_view name, ir::Value signal);
 	void add_instance(std::string_view cell_type, std::vector<BackendGraphBuilderBase::PortConnection> ports);
