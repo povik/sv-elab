@@ -187,6 +187,44 @@ endmodule
 EOF
 select -assert-count 0 full_case_no_latch_gate/t:$dlatch
 
+# (* full_case *) suppresses latch inference even without full coverage.
+design -reset
+read_slang <<EOF
+module full_case_attr_gate(input logic [1:0] sel, output logic [3:0] y, z);
+	always @(*) begin
+		(* full_case *)
+		case (sel)
+			2'b00: y = 4'd1;
+			2'b01: y = 4'd2;
+		endcase
+	end
+
+	always @(*) begin
+		(* full_case = 1 *)
+		case (sel)
+			2'b00: z = 4'd1;
+			2'b01: z = 4'd2;
+		endcase
+	end
+endmodule
+EOF
+select -assert-count 0 full_case_attr_gate/t:$dlatch
+
+# (* full_case = 0 *) does not suppress latch inference.
+design -reset
+read_slang <<EOF
+module full_case_false_attr_gate(input logic [1:0] sel, output logic [3:0] y);
+	always @(*) begin
+		(* full_case = 0 *)
+		case (sel)
+			2'b00: y = 4'd1;
+			2'b01: y = 4'd2;
+		endcase
+	end
+endmodule
+EOF
+select -assert-count 4 full_case_false_attr_gate/t:$dlatch
+
 # A latch inferred from an always_comb block is an error by default...
 design -reset
 test_slangdiag -expect "latch inferred for variable 'latch05_gate.q' driven from always_comb procedure (override with '--allow-always_comb-latches')"

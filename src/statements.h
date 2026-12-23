@@ -390,10 +390,18 @@ public:
 			}
 		}
 
+		auto has_attr = [&](std::string_view name) {
+			for (auto attr : netlist.compilation.getAttributes(stmt)) {
+				if (attr->name == name && !attr->getValue().isFalse())
+					return true;
+			}
+			return false;
+		};
 		bool full_case = stmt.check == ast::UniquePriorityCheck::Priority ||
-						 stmt.check == ast::UniquePriorityCheck::Unique;
+						 stmt.check == ast::UniquePriorityCheck::Unique || has_attr("full_case");
 		bool parallel_case = stmt.check == ast::UniquePriorityCheck::Unique ||
-							 stmt.check == ast::UniquePriorityCheck::Unique0;
+							 stmt.check == ast::UniquePriorityCheck::Unique0 ||
+							 has_attr("parallel_case");
 
 		ProceduralState remaining_state = std::move(context.state);
 		CFGPathPredicate::Ptr base_predicate = remaining_state.predicate;
