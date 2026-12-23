@@ -15,6 +15,7 @@
 #include <string>
 
 #include "backend_builder.h"
+#include "bitpattern.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/SemanticFacts.h"
 #include "slang/ast/Statement.h"
@@ -32,66 +33,6 @@ namespace slang_frontend {
 
 ValuePattern svint_to_pattern(NetlistContext &netlist, const slang::SVInt &svint, bool wildcard_x,
 		bool wildcard_z, slang::SourceLocation loc);
-
-static bool patterns_cover_dispatch(
-		ir::Value &dispatch, const std::vector<std::vector<ValuePattern>> &branches)
-{
-	uint64_t full_width = dispatch.size();
-	uint64_t width = full_width;
-	while (width > 0 && dispatch[width - 1] == Trit::S0)
-		width--;
-	if (width == 0 || width > 16)
-		return false;
-
-	uint64_t total = uint64_t{1} << width;
-	std::vector<bool> covered(total, false);
-
-	for (auto &compares : branches) {
-		for (auto &pat : compares) {
-			if (pat.size() < width)
-				continue;
-
-			bool skip_pattern = false;
-			for (uint64_t i = width; i < pat.size(); i++) {
-				if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
-					skip_pattern = true;
-					break;
-				}
-			}
-			if (skip_pattern)
-				continue;
-
-			uint64_t base = 0;
-			uint64_t dc_mask = 0;
-			for (uint64_t i = 0; i < width; i++) {
-				auto bit = pat.bits[i];
-				if (bit.is_wildcard()) {
-					dc_mask |= ((uint64_t)1) << i;
-				} else if (bit == PatternBit(Trit::S1)) {
-					base |= ((uint64_t)1) << i;
-				} else if (bit == PatternBit(Trit::S0)) {
-					// do nothing
-				} else {
-					skip_pattern = true;
-					break;
-				}
-			}
-			if (skip_pattern)
-				continue;
-
-			for (uint64_t dc_val = 0;; dc_val = (((dc_val | ~dc_mask) + 1) & dc_mask)) {
-				covered[base | dc_val] = true;
-				if (dc_val == dc_mask)
-					break;
-			}
-		}
-	}
-
-	for (uint64_t i = 0; i < total; i++)
-		if (!covered[i])
-			return false;
-	return true;
-}
 
 static bool detect_bmux_criteria(
 		ir::Value dispatch, const std::vector<std::vector<ValuePattern>> &compares)
@@ -377,6 +318,7 @@ public:
 
 		ir::Value dispatch = eval(stmt.expr);
 		bool inside_case = stmt.condition == Condition::Inside;
+		bitpattern::BitPatternPool pattern_pool(dispatch);
 
 		auto prepare_compares = [&](const auto &item) {
 			std::vector<ValuePattern> compares;
@@ -415,9 +357,12 @@ public:
 		std::vector<PreparedBranch> branches;
 		std::vector<std::vector<ValuePattern>> branch_compares;
 
-		for (auto &item : stmt.items) {
-			if (inside_case) {
-				require(stmt, stmt.expr.type->isIntegral());
+		if (inside_case) {
+			// Not taking `inside` comparisons from the pattern pool is
+			// conservative: it keeps the pool non-empty so that an implicit
+			// fallthrough is still emitted when needed.
+			require(stmt, stmt.expr.type->isIntegral());
+			for (auto &item : stmt.items) {
 				ir::Net cond = Trit::S0;
 				for (auto expr : item.expressions) {
 					assert_invariant(expr);
@@ -425,23 +370,30 @@ public:
 				}
 				branches.push_back({cond, item.stmt});
 				branch_compares.emplace_back();
-				continue;
 			}
-
-			auto compares = prepare_compares(item);
-			ir::Net cond = Trit::S0;
-			for (auto &pat : compares)
-				cond = netlist.LogicOr(cond, matches_pattern(netlist, pat, dispatch));
-			branches.push_back({cond, item.stmt});
-			branch_compares.push_back(std::move(compares));
+		} else {
+			for (auto &item : stmt.items) {
+				auto compares = prepare_compares(item);
+				std::vector<ValuePattern> surviving;
+				surviving.reserve(compares.size());
+				ir::Net cond = Trit::S0;
+				for (auto &pat : compares) {
+					if (!pattern_pool.take(pat))
+						continue;
+					cond = netlist.LogicOr(cond, matches_pattern(netlist, pat, dispatch));
+					surviving.push_back(std::move(pat));
+				}
+				if (surviving.empty())
+					continue;
+				branches.push_back({cond, item.stmt});
+				branch_compares.push_back(std::move(surviving));
+			}
 		}
 
 		bool full_case = stmt.check == ast::UniquePriorityCheck::Priority ||
 						 stmt.check == ast::UniquePriorityCheck::Unique;
 		bool parallel_case = stmt.check == ast::UniquePriorityCheck::Unique ||
 							 stmt.check == ast::UniquePriorityCheck::Unique0;
-		if (!inside_case && !full_case && !stmt.defaultCase)
-			full_case = patterns_cover_dispatch(dispatch, branch_compares);
 
 		ProceduralState remaining_state = std::move(context.state);
 		CFGPathPredicate::Ptr base_predicate = remaining_state.predicate;
@@ -476,8 +428,9 @@ public:
 			branch(branches[i].cond, branches[i].body, branch_compares[i], false);
 
 		if (stmt.defaultCase) {
+			pattern_pool.take_all();
 			branch(Trit::S1, stmt.defaultCase, {}, true);
-		} else if (!full_case || branch_count == 0) {
+		} else if ((!full_case && !pattern_pool.empty()) || branch_count == 0) {
 			// Unless a case is explicitly marked full case, it has a
 			// fallthrough arm. Even when it is full case, add a fallthrough
 			// arm when all of its arms were statically determined as
