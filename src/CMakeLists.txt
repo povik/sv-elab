@@ -15,8 +15,6 @@ add_library(yosys-slang ${LIBRARY_TYPE}
     yosys_plugin/backend_builder.cc
     yosys_plugin/backend_builder.h
     yosys_plugin/blackboxes.cc
-    yosys_plugin/cases.cc
-    yosys_plugin/cases.h
     yosys_plugin/driver.cc
     yosys_plugin/driver.h
     yosys_plugin/ir.cc
@@ -25,6 +23,8 @@ add_library(yosys-slang ${LIBRARY_TYPE}
     addressing.cc
     async_pattern.cc
     async_pattern.h
+    bitpattern.cc
+    bitpattern.h
     builder.cc
     calculate.cc
     diag.cc
@@ -32,6 +32,7 @@ add_library(yosys-slang ${LIBRARY_TYPE}
     initialization.cc
     lvalue.cc
     memory.h
+    persistent_map.h
     naming.cc
     procedural.cc
     slang_frontend.cc

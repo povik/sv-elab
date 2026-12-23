@@ -37,6 +37,7 @@ struct BackendGraphBuilder : BackendGraphBuilderBase
 	ir::Value Shift(ir::Value a, ir::Value s, bool s_signed, uint64_t result_width) override;
 	ir::Value Shiftx(ir::Value a, ir::Value s, bool s_signed, uint64_t result_width) override;
 	ir::Value Mux(ir::Value a, ir::Value b, ir::Net s) override;
+	ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s) override;
 
 	ir::Value add_placeholder_signal(uint64_t width, std::string_view name_suggestion = ""sv,
 			bool public_name = false) override;
@@ -59,6 +60,8 @@ struct BackendGraphBuilder : BackendGraphBuilderBase
 			const ir::Net clear, const ir::Value &d, const ir::Value &q, bool clk_polarity = true,
 			bool set_polarity = true, bool clear_polarity = true,
 			bool set_over_clear = true) override;
+	void add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d, const ir::Value &q,
+			bool en_polarity = true) override;
 
 	void instantiate_blackbox(std::string_view cell_type, std::string_view name,
 			std::span<PortConnection> port_connections,

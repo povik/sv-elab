@@ -20,12 +20,10 @@
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backend_builder.h"
-#ifndef SLANG_NO_YOSYS
-#include "cases.h"
-#endif
 #include "diag.h"
 #include "slang/text/SourceLocation.h"
 #include "slang_frontend.h"
@@ -52,29 +50,29 @@ EnterAutomaticScopeGuard::~EnterAutomaticScopeGuard()
 }
 
 RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(ProceduralContext &context,
-		EscapeConstructKind kind, const ast::SubroutineSymbol *subroutine)
-	: flag(Variable::escape_flag(context.flag_counter++)), context(context)
+		EscapeConstructKind kind, const ast::SubroutineSymbol *subroutine, CFGJoinStaging &target)
+	: context(context)
 {
 	assert(kind == EscapeConstructKind::FunctionBody);
 	context.escape_stack.emplace_back();
 	auto &construct = context.escape_stack.back();
+	construct.depth = (int)context.escape_stack.size() - 1;
 	construct.kind = kind;
 	construct.subroutine = subroutine;
-	construct.flag = flag;
-	context.do_simple_assign(subroutine->location, flag, ir::Net(Trit::S0), true);
+	construct.target = &target;
 }
 
-RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(
-		ProceduralContext &context, EscapeConstructKind kind, const ast::Statement *statement)
-	: flag(Variable::escape_flag(context.flag_counter++)), context(context)
+RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(ProceduralContext &context,
+		EscapeConstructKind kind, [[maybe_unused]] const ast::Statement *statement,
+		CFGJoinStaging &target)
+	: context(context)
 {
 	assert_invariant(kind == EscapeConstructKind::Loop || kind == EscapeConstructKind::LoopBody);
 	context.escape_stack.emplace_back();
 	auto &construct = context.escape_stack.back();
+	construct.depth = (int)context.escape_stack.size() - 1;
 	construct.kind = kind;
-	construct.flag = flag;
-	context.do_simple_assign(
-			statement->sourceRange.start(), flag, ir::Net(Trit::S0), true);
+	construct.target = &target;
 }
 
 ProcessTiming::ProcessTiming(Kind kind) : kind(kind)
@@ -83,16 +81,37 @@ ProcessTiming::ProcessTiming(Kind kind) : kind(kind)
 ProcessTiming ProcessTiming::implicit(ProcessTiming::Implicit);
 ProcessTiming ProcessTiming::initial(ProcessTiming::Initial);
 
-void ProceduralContext::signal_escape(slang::SourceLocation loc, EscapeConstructKind kind)
+void ProceduralContext::signal_escape(
+		[[maybe_unused]] slang::SourceLocation loc, EscapeConstructKind kind)
 {
 	auto it = escape_stack.rbegin();
 	while (it != escape_stack.rend()) {
-		do_simple_assign(loc, it->flag, ir::Net(Trit::S1), true);
 		if (it->kind == kind)
 			break;
 		it++;
 	}
 	assert_invariant(it != escape_stack.rend());
+	ProceduralState escaped = take_state();
+	if (it->target) {
+		if (!escaped.known_unreachable())
+			seen_escapes = std::min(seen_escapes, it->depth);
+		it->target->add_inedge(std::move(escaped));
+	}
+}
+
+EscapeTripwire::EscapeTripwire(ProceduralContext &context)
+	: context(context), saved_seen_escapes(context.seen_escapes),
+	  threshold((int)context.escape_stack.size())
+{
+	context.seen_escapes = threshold;
+}
+
+EscapeTripwire::~EscapeTripwire()
+{
+	if (engaged())
+		context.seen_escapes = std::min(saved_seen_escapes, context.seen_escapes);
+	else
+		context.seen_escapes = saved_seen_escapes;
 }
 
 const ast::SubroutineSymbol *ProceduralContext::get_current_subroutine()
@@ -109,19 +128,77 @@ RegisterEscapeConstructGuard::~RegisterEscapeConstructGuard()
 	context.escape_stack.pop_back();
 }
 
-ProceduralContext::ProceduralContext(NetlistContext &netlist, ProcessTiming &timing)
-	: unroll_limit(netlist, netlist.settings.unroll_limit(), netlist.settings.call_depth_limit()),
-	  netlist(netlist), timing(timing),
-	  eval(*this)
+CFGPathPredicate::Ptr CFGPathPredicate::root()
 {
-#ifndef SLANG_MUX_LOWERING
-	root_case = std::make_unique<Case>();
-	current_case = root_case->add_switch({})->add_case({});
-#endif
+	static CFGPathPredicate::Ptr predicate =
+			std::make_shared<CFGPathPredicate>(nullptr, ir::Net(Trit::S1), ir::Net(Trit::S1));
+	return predicate;
 }
 
-ProceduralContext::~ProceduralContext()
+CFGPathPredicate::Ptr CFGPathPredicate::unreachable()
+{
+	static CFGPathPredicate::Ptr predicate =
+			std::make_shared<CFGPathPredicate>(nullptr, ir::Net(Trit::S0), ir::Net(Trit::S0));
+	return predicate;
+}
+
+ProceduralState::ProceduralState(NetlistContext &netlist)
+	: netlist(netlist), predicate(CFGPathPredicate::root()), visible_assignments(netlist.variables),
+	  secondary_assignments(netlist.variables), def_assigned(netlist.variables)
 {}
+
+ProceduralState ProceduralState::clone() const
+{
+	ProceduralState ret(netlist);
+	ret.predicate = predicate;
+	ret.visible_assignments = visible_assignments;
+	ret.secondary_assignments = secondary_assignments;
+	ret.def_assigned = def_assigned;
+	return ret;
+}
+
+ProceduralState ProceduralState::branch(ir::Net condition)
+{
+	if (condition == Trit::S1) {
+		ProceduralState ret = std::move(*this);
+		*this = ProceduralState(netlist);
+		predicate = CFGPathPredicate::unreachable();
+		return ret;
+	}
+	if (condition == Trit::S0) {
+		ProceduralState ret(netlist);
+		ret.predicate = CFGPathPredicate::unreachable();
+		return ret;
+	}
+
+	ir::Net negated_condition = netlist.LogicNot(condition);
+	CFGPathPredicate::Ptr true_predicate = std::make_shared<CFGPathPredicate>(
+			predicate, condition, netlist.LogicAnd(predicate->enable, condition));
+	CFGPathPredicate::Ptr false_predicate = std::make_shared<CFGPathPredicate>(
+			predicate, negated_condition, netlist.LogicAnd(predicate->enable, negated_condition));
+	ProceduralState ret = clone();
+	ret.predicate = std::move(true_predicate);
+	predicate = std::move(false_predicate);
+	return ret;
+}
+
+ProceduralContext::ProceduralContext(NetlistContext &netlist, ProcessTiming &timing)
+	: unroll_limit(netlist, netlist.settings.unroll_limit(), netlist.settings.call_depth_limit()),
+	  netlist(netlist), timing(timing), eval(*this), state(netlist)
+{}
+
+ProceduralContext::~ProceduralContext()
+{
+	finalize_placeholders();
+}
+
+ProceduralState ProceduralContext::take_state()
+{
+	ProceduralState ret = std::move(state);
+	state = ProceduralState(netlist);
+	state.predicate = CFGPathPredicate::unreachable();
+	return ret;
+}
 
 void ProceduralContext::inherit_state(ProceduralContext &other)
 {
@@ -132,39 +209,16 @@ void ProceduralContext::inherit_state(ProceduralContext &other)
 	seen_blocking_assignment = other.seen_blocking_assignment;
 	seen_nonblocking_assignment = other.seen_nonblocking_assignment;
 	preceding_memwr = other.preceding_memwr;
-	vstate = other.vstate;
-	flag_counter = other.flag_counter;
-}
-
-#ifndef SLANG_MUX_LOWERING
-void ProceduralContext::copy_case_tree_into(RTLIL::CaseRule &rule)
-{
-	root_case->copy_into(netlist, &rule);
-}
-#endif
-
-void ProceduralContext::descend_into_empty_case()
-{
-#ifndef SLANG_MUX_LOWERING
-	current_case = current_case->add_switch({})->add_case({});
-#endif
+	state = other.state.clone();
 }
 
 VariableBits ProceduralContext::all_driven()
 {
-	VariableBits all_driven;
-	for (auto pair : vstate.visible_assignments) {
-		all_driven.append(pair.first);
-	}
-
-	all_driven.sort_and_unify();
-
-	VariableBits all_driven_filtered;
-	for (auto chunk : all_driven.chunks())
-		if (chunk.variable.kind == Variable::Static)
-			all_driven_filtered.append(VariableBits(chunk));
-
-	return all_driven_filtered;
+	VariableBits driven;
+	for (auto bit : state.visible_assignments.keys())
+		if (bit.variable.kind == Variable::Static)
+			driven.append(bit);
+	return driven;
 }
 
 ir::Net ProceduralContext::case_enable()
@@ -172,46 +226,32 @@ ir::Net ProceduralContext::case_enable()
 	if (timing.kind == ProcessTiming::Initial) {
 		return Trit::S1;
 	}
-#ifdef SLANG_MUX_LOWERING
-	return enabled;
-#else
-	ir::Value ret = netlist.add_placeholder_signal(1);
-	root_case->aux_actions.emplace_back(ret, RTLIL::State::S0);
-	current_case->aux_actions.emplace_back(ret, RTLIL::State::S1);
-	return ret.as_net();
-#endif
+	return state.enable();
 }
 
-void crop_zero_mask(const ir::Value &mask, ir::Value &target)
+// Drops the bit positions at which `mask` equals `dropped`
+static void crop_masked_bits(Trit dropped, VariableBits &lvalue, ir::Value &rvalue, ir::Value &mask)
 {
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::S0)
-			target.remove(i, 1);
-	}
-}
+	uint64_t width = mask.size();
+	uint64_t i = 0;
+	while (i < width && std::as_const(mask)[i] != dropped)
+		i++;
+	if (i == width)
+		return;
 
-void crop_zero_mask(const ir::Value &mask, VariableBits &target)
-{
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::S0)
-			target.remove(i);
+	VariableBits kept_lvalue = lvalue.extract(0, i);
+	ir::Value kept_rvalue = rvalue.extract(0, i);
+	ir::Value kept_mask = mask.extract(0, i);
+	for (i++; i < width; i++) {
+		if (std::as_const(mask)[i] == dropped)
+			continue;
+		kept_lvalue.append(lvalue[i]);
+		kept_rvalue.append(std::as_const(rvalue)[i]);
+		kept_mask.append(std::as_const(mask)[i]);
 	}
-}
-
-void crop_undef_mask(const ir::Value &mask, ir::Value &target)
-{
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::Sx)
-			target.remove(i, 1);
-	}
-}
-
-void crop_undef_mask(const ir::Value &mask, VariableBits &target)
-{
-	for (int i = mask.size() - 1; i >= 0; i--) {
-		if (mask[i] == Trit::Sx)
-			target.remove(i);
-	}
+	lvalue = std::move(kept_lvalue);
+	rvalue = std::move(kept_rvalue);
+	mask = std::move(kept_mask);
 }
 
 void ProceduralContext::update_variable_state(slang::SourceLocation loc, VariableBits lvalue,
@@ -220,9 +260,7 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 	assert_invariant(lvalue.bitwidth() == (uint64_t)unmasked_rvalue.size());
 	assert_invariant(lvalue.bitwidth() == (uint64_t)mask.size());
 
-	crop_zero_mask(mask, lvalue);
-	crop_zero_mask(mask, unmasked_rvalue);
-	crop_zero_mask(mask, mask);
+	crop_masked_bits(Trit::S0, lvalue, unmasked_rvalue, mask);
 
 	for (auto chunk : lvalue.chunks()) {
 		if (chunk.variable.kind == Variable::Static) {
@@ -263,9 +301,7 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 	}
 
 	if (timing.kind == ProcessTiming::Initial) {
-		crop_undef_mask(mask, lvalue);
-		crop_undef_mask(mask, unmasked_rvalue);
-		crop_undef_mask(mask, mask);
+		crop_masked_bits(Trit::Sx, lvalue, unmasked_rvalue, mask);
 
 		ir::Value &rvalue = unmasked_rvalue;
 
@@ -280,7 +316,6 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 			case Variable::Invalid: continue;
 
 			case Variable::Local:
-			case Variable::EscapeFlag:
 				for (uint64_t i = 0; i < size; i++) {
 					initial_locals_state[chunk[i]] = rvalue[base + i].as_trit();
 				}
@@ -306,19 +341,19 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 		return;
 	}
 
-#ifndef SLANG_MUX_LOWERING
-	current_case->actions.push_back(Case::Action{loc, lvalue, mask, unmasked_rvalue});
-#endif
+	record_assignment(lvalue, mask, state.enable());
+	record_secondary_assignment(lvalue, unmasked_rvalue, mask);
 
 	if (mask.is_fully_ones()) {
 		// shortcut path to support initialization of automatic variables
 		// (evaluating the background value is unavailable on the first
 		// assignment)
-		vstate.set(lvalue, unmasked_rvalue);
+		state.set(lvalue, unmasked_rvalue);
 	} else {
-		ir::Value rvalue_background = vstate.evaluate(netlist, lvalue);
+		materialize_placeholders(lvalue);
+		ir::Value rvalue_background = state.evaluate(netlist, lvalue);
 		ir::Value rvalue = netlist.Bwmux(rvalue_background, unmasked_rvalue, mask);
-		vstate.set(lvalue, rvalue);
+		state.set(lvalue, rvalue);
 	}
 }
 
@@ -340,7 +375,6 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 			case Variable::Invalid: assert_invariant(false && "unreachable");
 
 			case Variable::Local:
-			case Variable::EscapeFlag:
 				for (uint64_t i = 0; i < size; i++) {
 					subed.append(initial_locals_state.at(chunk[i], Trit::Sx));
 				}
@@ -355,14 +389,33 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 		}
 	} else {
 		for (auto chunk : bits.chunks()) {
+			if (chunk.variable.kind != Variable::Static) {
+				subed.append(state.evaluate(netlist, chunk));
+				continue;
+			}
+
 			// We disallow mixing of blocking and non-blocking assignments to the
 			// same variable from the same process. That simplifies the handling
 			// here.
-			if (chunk.variable.kind != Variable::Static ||
-					seen_blocking_assignment.count(chunk.variable))
-				subed.append(vstate.evaluate(netlist, chunk));
-			else
+			if (!seen_blocking_assignment.count(chunk.variable)) {
 				subed.append(netlist.convert_static(chunk));
+				continue;
+			}
+
+			for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
+				VariableBit bit = chunk[i];
+				if (!may_assigned(bit)) {
+					// No assignment to this bit happened on this path yet, so
+					// the static signal is the exact value.
+					subed.append(netlist.convert_static(VariableBits(bit)));
+					continue;
+				}
+				// If some path assigned the bit and another did not, a read here can
+				// expose the unassigned/background value.
+				if (!def_assigned(bit))
+					old_observable.insert(bit);
+				subed.append(state.evaluate(netlist, VariableBits(bit)));
+			}
 		}
 	}
 
@@ -497,12 +550,130 @@ void ProceduralContext::assign_rvalue(
 	}
 }
 
-Variable ProceduralContext::get_disable_flag()
+ir::Net ProceduralContext::placeholder(const VariableBit &bit)
 {
-	if (escape_stack.empty())
-		return Variable();
-	else
-		return escape_stack.back().flag;
+	auto it = placeholders.find(bit.variable);
+	if (it == placeholders.end()) {
+		ir::Value sig = netlist.add_placeholder_signal(bit.variable.bitwidth(), "unassigned");
+		it = placeholders.emplace(bit.variable, sig).first;
+	}
+	placeholder_bits.insert(bit);
+	return std::as_const(it->second)[bit.offset];
+}
+
+ir::Net ProceduralContext::assign_enable(const VariableBit &bit)
+{
+	if (auto it = assign_enables.find(bit); it != assign_enables.end())
+		return it->second;
+	return ir::Net(Trit::S0);
+}
+
+void ProceduralContext::record_assignment(
+		const VariableBits &lvalue, const ir::Value &mask, ir::Net enabled)
+{
+	if (state.known_unreachable())
+		return;
+
+	VariableBits static_bits;
+	ir::Value static_mask;
+	for (uint64_t i = 0; i < lvalue.bitwidth(); i++) {
+		VariableBit bit = lvalue[i];
+		if (bit.variable.kind != Variable::Static)
+			continue;
+
+		if (mask[i] == Trit::S1)
+			state.def_assigned.set(bit, {});
+		static_bits.append(bit);
+		static_mask.append(mask[i]);
+	}
+
+	// The enables are only read when inferring latches
+	if (!comb_like_process || static_bits.empty())
+		return;
+
+	ir::Value previous;
+	for (auto bit : static_bits)
+		previous.append(assign_enable(bit));
+
+	ir::Value enables = netlist.Or(
+			previous, netlist.And(ir::Value(enabled).repeat(static_mask.size()), static_mask));
+
+	for (uint64_t i = 0; i < static_bits.bitwidth(); i++)
+		assign_enables[static_bits[i]] = std::as_const(enables)[i];
+}
+
+void ProceduralContext::record_secondary_assignment(
+		const VariableBits &lvalue, const ir::Value &unmasked_rvalue, const ir::Value &mask)
+{
+	if (state.known_unreachable())
+		return;
+
+	// Bits written under a mask, to be merged with what was assigned before
+	VariableBits masked_bits;
+	ir::Value previous, masked_rvalue, masked_mask;
+
+	for (uint64_t i = 0; i < lvalue.bitwidth(); i++) {
+		VariableBit bit = lvalue[i];
+		if (bit.variable.kind != Variable::Static)
+			continue;
+
+		// The values are only read under comb_like_process, where they form the
+		// secondary mux network. Elsewhere all that matters is that the bit has
+		// an entry, marking it as assigned.
+		if (!comb_like_process) {
+			state.secondary_assignments.set(bit, Trit::Sx);
+		} else if (mask[i] == Trit::S1) {
+			state.secondary_assignments.set(bit, unmasked_rvalue[i]);
+		} else {
+			const ir::Net *found = state.secondary_assignments.find(bit);
+			masked_bits.append(bit);
+			previous.append(found ? *found : ir::Net(Trit::Sx));
+			masked_rvalue.append(unmasked_rvalue[i]);
+			masked_mask.append(mask[i]);
+		}
+	}
+
+	if (masked_bits.empty())
+		return;
+
+	ir::Value merged = netlist.Bwmux(previous, masked_rvalue, masked_mask);
+	for (uint64_t i = 0; i < masked_bits.bitwidth(); i++)
+		state.secondary_assignments.set(masked_bits[i], std::as_const(merged)[i]);
+}
+
+void ProceduralContext::materialize_placeholders(const VariableBits &bits)
+{
+	// At a value merge point, unassigned static background bits must be
+	// represented by the per-process old-value placeholder rather than the
+	// static signal itself.
+	for (uint64_t i = 0; i < bits.bitwidth(); i++) {
+		VariableBit bit = bits[i];
+		if (bit.variable.kind == Variable::Static && !state.visible_assignments.contains(bit))
+			state.set(VariableBits(bit), placeholder(bit));
+	}
+}
+
+void ProceduralContext::finalize_placeholders()
+{
+	for (auto &[variable, signal] : placeholders) {
+		ir::Value target, source;
+		for (uint64_t i = 0; i < variable.bitwidth(); i++) {
+			VariableBit bit{variable, i};
+			if (!placeholder_bits.count(bit))
+				continue;
+
+			// The background placeholder stands for the old value; see
+			// handle_comb_like_process for details.
+			target.append(std::as_const(signal)[i]);
+			if (old_observable.count(bit) || !comb_like_process)
+				source.append(netlist.convert_static(VariableBits(bit)));
+			else
+				source.append(Trit::Sx);
+		}
+		netlist.connect(target, source);
+	}
+	placeholders.clear();
+	placeholder_bits.clear();
 }
 
 UnrollLimitTracking::UnrollLimitTracking(NetlistContext &netlist, int limit, int call_depth_limit)
@@ -551,23 +722,21 @@ bool UnrollLimitTracking::unroll_tick(const ast::Statement *symbol)
 	return true;
 }
 
-bool UnrollLimitTracking::enter_call(const ast::SubroutineSymbol &subroutine,
-		slang::SourceRange range)
+bool UnrollLimitTracking::enter_call(
+		const ast::SubroutineSymbol &subroutine, slang::SourceRange range)
 {
 	if (call_error_issued)
 		return false;
 
 	if (call_depth >= call_depth_limit) {
-		auto &diag = netlist.add_diag(diag::CallDepthLimitReached, range)
-				<< call_depth_limit;
+		auto &diag = netlist.add_diag(diag::CallDepthLimitReached, range) << call_depth_limit;
 
 		// Report the (partial) call stack we got here through, innermost
 		// first. Collapse repeated call sites so that direct recursion
 		// does not flood the diagnostic with identical notes.
 		std::vector<slang::SourceRange> seen;
 		for (auto it = active_calls.rbegin(); it != active_calls.rend(); it++) {
-			if (it->range == range
-					|| std::find(seen.begin(), seen.end(), it->range) != seen.end())
+			if (it->range == range || std::find(seen.begin(), seen.end(), it->range) != seen.end())
 				continue;
 			seen.push_back(it->range);
 			diag.addNote(diag::NoteCallChain, it->range) << it->subroutine->name;
@@ -588,6 +757,321 @@ void UnrollLimitTracking::exit_call()
 	active_calls.pop_back();
 	if (--call_depth == 0)
 		call_error_issued = false;
+}
+
+CFGJoinStaging::CFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate)
+	: context(context), base_predicate(std::move(base_predicate)), escape_tripwire(context)
+{}
+
+CFGJoinStaging::~CFGJoinStaging()
+{
+	if (!finalized)
+		finalize();
+}
+
+void CFGJoinStaging::add_inedge(ProceduralState state)
+{
+	if (state.known_unreachable())
+		return;
+	inedges.push_back(std::move(state));
+}
+
+void CFGJoinStaging::finalize()
+{
+	assert_invariant(!finalized);
+	finalized = true;
+	auto &netlist = context.netlist;
+
+	if (inedges.empty()) {
+		context.state = ProceduralState(netlist);
+		context.state.predicate = CFGPathPredicate::unreachable();
+		return;
+	}
+
+	if (inedges.size() == 1) {
+		context.state = std::move(inedges[0]);
+		// Apply the same base predicate restore to the single-edge case as
+		// well; see below for the rationale.
+		if (!escape_tripwire.engaged())
+			context.state.predicate = base_predicate;
+		return;
+	}
+
+	assert_invariant(base_predicate != nullptr);
+
+	// TODO: cache storage could later be moved onto CFGPathPredicate itself
+	// in a scratch field.
+	hashlib::dict<const CFGPathPredicate *, ir::Net> local_select_cache;
+	local_select_cache[base_predicate.get()] = Trit::S1;
+
+	auto local_select = [&](const ProceduralState &edge) -> ir::Net {
+		std::vector<const CFGPathPredicate *> chain;
+		const CFGPathPredicate *predicate = edge.predicate.get();
+		while (!local_select_cache.count(predicate)) {
+			assert_invariant(predicate != nullptr);
+			chain.push_back(predicate);
+			predicate = predicate->parent.get();
+		}
+
+		ir::Net ret = local_select_cache.at(predicate);
+		for (auto it = chain.rbegin(); it != chain.rend(); it++) {
+			ret = netlist.LogicAnd(ret, (*it)->condition);
+			local_select_cache[*it] = ret;
+		}
+		return ret;
+	};
+
+	std::vector<ir::Net> path_selects;
+	for (auto &edge : inedges)
+		path_selects.push_back(local_select(edge));
+
+	// Restoring the base predicate when no escape occurred keeps the undefined
+	// behavior of a case explicitly annotated 'full' from spreading downstream
+	// and makes for simpler downstream control logic.
+	ProceduralState result(netlist);
+	if (!escape_tripwire.engaged()) {
+		result.predicate = base_predicate;
+	} else {
+		ir::Value inedge_selects;
+		for (auto select : path_selects)
+			inedge_selects.append(select);
+		ir::Net local_enable = netlist.ReduceBool(inedge_selects);
+		result.predicate = std::make_shared<CFGPathPredicate>(base_predicate, local_enable,
+				netlist.LogicAnd(base_predicate->enable, local_enable));
+	}
+
+	// Merges one of the value maps of the inedges into `result`, calling on
+	// `missing` for the value of bits an edge has no entry for. Only the bits on
+	// which the maps differ need any work, the rest is carried over from the
+	// first edge.
+	auto merge = [&](VariableBitMap<ir::Net> ProceduralState::*map, auto &&missing) {
+		std::vector<const VariableBitMap<ir::Net> *> maps;
+		for (auto &edge : inedges)
+			maps.push_back(&(edge.*map));
+
+		auto edge_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
+			if (const ir::Net *found = (edge.*map).find(bit))
+				return *found;
+			return missing(bit);
+		};
+
+		result.*map = inedges[0].*map;
+
+		VariableBits muxed;
+		for (auto bit : VariableBitMap<ir::Net>::differences(maps)) {
+			ir::Net value = edge_value(inedges[0], bit);
+			bool same = true;
+			for (size_t i = 1; i < inedges.size(); i++) {
+				if (edge_value(inedges[i], bit) != value) {
+					same = false;
+					break;
+				}
+			}
+			if (same)
+				(result.*map).set(bit, value);
+			else
+				muxed.append(bit);
+		}
+
+		for (auto chunk : muxed.chunks()) {
+			std::vector<ir::Value> values;
+			for (auto &edge : inedges) {
+				ir::Value word;
+				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+					word.append(edge_value(edge, chunk[i]));
+				values.push_back(std::move(word));
+			}
+
+			ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
+
+			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+				(result.*map).set(chunk[i], merged[i]);
+		}
+	};
+
+	// Selects use only the path predicate conditions below the base predicate;
+	// its enable is factored into the result predicate. Materialized full
+	// enables are allowed to contain redundant gates for synthesis to clean up.
+	merge(&ProceduralState::visible_assignments, [&](const VariableBit &bit) -> ir::Net {
+		if (bit.variable.kind == Variable::Static)
+			return context.placeholder(bit);
+		return Trit::Sx;
+	});
+
+	// The secondary assignment-only tree is merged separately. Missing values on
+	// a path fall back to X, so this tree never structurally refers to
+	// background placeholders.
+	merge(&ProceduralState::secondary_assignments,
+			[](const VariableBit &) -> ir::Net { return Trit::Sx; });
+
+	// Def-assigned is intersected across accepted paths
+	std::vector<const VariableBitSet *> def_sets;
+	for (auto &edge : inedges)
+		def_sets.push_back(&edge.def_assigned);
+	result.def_assigned = inedges[0].def_assigned;
+	for (auto bit : VariableBitSet::differences(def_sets))
+		result.def_assigned.erase(bit);
+
+	context.state = std::move(result);
+}
+
+ir::Value CFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+		const std::vector<ir::Value> &values, const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == path_selects.size());
+	ir::Value words;
+	for (auto &word : values)
+		words.append(word);
+	ir::Value selects;
+	for (auto select : path_selects)
+		selects.append(select);
+	return netlist.Pmux(ir::Net(Trit::Sx).repeat(chunk.bitwidth()), words, selects);
+}
+
+ParallelCFGJoinStaging::~ParallelCFGJoinStaging()
+{
+	finalize();
+}
+
+void ParallelCFGJoinStaging::add_inedge(ProceduralState state,
+		[[maybe_unused]] const std::vector<ValuePattern> &compares, std::optional<ir::Net> select)
+{
+	if (state.known_unreachable())
+		return;
+	inedge_selects.push_back(select);
+	CFGJoinStaging::add_inedge(std::move(state));
+}
+
+ir::Value ParallelCFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+		const std::vector<ir::Value> &values,
+		[[maybe_unused]] const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == inedges.size());
+	assert_invariant(inedge_selects.size() == inedges.size());
+
+	ir::Value default_word = ir::Net(Trit::Sx).repeat(chunk.bitwidth());
+	ir::Value words, selects;
+	bool has_background = false;
+	for (size_t i = 0; i < values.size(); i++) {
+		if (inedge_selects[i]) {
+			words.append(values[i]);
+			selects.append(*inedge_selects[i]);
+		} else {
+			assert_invariant(!has_background);
+			default_word = values[i];
+			has_background = true;
+		}
+	}
+
+	if (selects.empty())
+		return default_word;
+	return netlist.Pmux(default_word, words, selects);
+}
+
+MuxCFGJoinStaging::MuxCFGJoinStaging(
+		ProceduralContext &context, CFGPathPredicate::Ptr base_predicate, ir::Net condition)
+	: CFGJoinStaging(context, std::move(base_predicate)), condition(condition)
+{}
+
+MuxCFGJoinStaging::~MuxCFGJoinStaging()
+{
+	finalize();
+}
+
+ir::Value MuxCFGJoinStaging::mux_chunk(NetlistContext &netlist,
+		[[maybe_unused]] const VariableChunk &chunk, const std::vector<ir::Value> &values,
+		[[maybe_unused]] const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == 2);
+	return netlist.Mux(values[0], values[1], condition);
+}
+
+BmuxCFGJoinStaging::BmuxCFGJoinStaging(
+		ProceduralContext &context, CFGPathPredicate::Ptr base_predicate, ir::Value dispatch)
+	: CFGJoinStaging(context, std::move(base_predicate)), dispatch(std::move(dispatch))
+{}
+
+BmuxCFGJoinStaging::~BmuxCFGJoinStaging()
+{
+	finalize();
+}
+
+void BmuxCFGJoinStaging::add_inedge(ProceduralState state,
+		const std::vector<ValuePattern> &compares, [[maybe_unused]] std::optional<ir::Net> select)
+{
+	if (state.known_unreachable())
+		return;
+	inedge_compares.push_back(compares);
+	CFGJoinStaging::add_inedge(std::move(state));
+}
+
+ir::Value BmuxCFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+		const std::vector<ir::Value> &values,
+		[[maybe_unused]] const std::vector<ir::Net> &path_selects)
+{
+	assert_invariant(values.size() == inedge_compares.size());
+	assert_invariant(values.size() == inedges.size());
+
+	int width = (int)dispatch.size();
+	while (width > 0 && dispatch[width - 1] == Trit::S0)
+		width--;
+	assert_invariant(width > 0 && width <= 24);
+
+	ir::Value bmux_a = ir::Net(Trit::Sx).repeat(chunk.bitwidth() << width);
+	for (size_t idx = inedges.size(); idx-- > 0;) {
+		auto &compares = inedge_compares[idx];
+		ir::Value chunk_updated = values[idx];
+
+		if (compares.empty()) {
+			bmux_a = chunk_updated.repeat(1 << width);
+			continue;
+		}
+
+		for (auto &pat : compares) {
+			if ((int)pat.size() < width)
+				continue;
+
+			bool ignore_pattern = false;
+			for (int i = width; i < (int)pat.size(); i++) {
+				if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
+					assert_invariant(pat.bits[i].is_const());
+					ignore_pattern = true;
+					break;
+				}
+			}
+			if (ignore_pattern)
+				continue;
+
+			uint64_t base = 0;
+			uint64_t dc_mask = 0;
+			for (int i = 0; i < width; i++) {
+				auto bit = pat.bits[i];
+				if (bit.is_wildcard()) {
+					dc_mask |= ((uint64_t)1) << i;
+				} else if (bit == PatternBit(Trit::S1)) {
+					base |= ((uint64_t)1) << i;
+				} else if (bit == PatternBit(Trit::S0)) {
+					// do nothing
+				} else if (bit == PatternBit(Trit::Sx)) {
+					ignore_pattern = true;
+				} else {
+					assert_invariant(false && "unreachable");
+				}
+			}
+			if (ignore_pattern)
+				continue;
+
+			for (uint64_t dc_val = 0;; dc_val = (((dc_val | ~dc_mask) + 1) & dc_mask)) {
+				uint64_t base_idx = (base | dc_val) * chunk.bitwidth();
+				for (uint64_t offset = 0; offset < chunk.bitwidth(); offset++)
+					bmux_a[base_idx + offset] = chunk_updated[offset];
+				if (dc_val == dc_mask)
+					break;
+			}
+		}
+	}
+
+	return netlist.Bmux(bmux_a, dispatch.extract(0, width));
 }
 
 }; // namespace slang_frontend

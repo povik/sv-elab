@@ -1,0 +1,168 @@
+# Original reproducer: function called unconditionally and conditionally.
+design -reset
+read_slang <<EOF
+module t4kq (input wire g7w, input wire n2c, input wire e9d,
+		output reg r5m, output reg w3z);
+function q8j;
+	input h6t;
+	q8j = ~h6t;
+endfunction
+
+always @* r5m = q8j(n2c);
+always @* begin
+	w3z = 1'b0;
+	if (g7w)
+		w3z = q8j(e9d);
+end
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+
+# Two unconditional call sites.
+design -reset
+read_slang <<EOF
+module two_sites(input [3:0] a, b, output reg [3:0] ya, yb);
+function [3:0] inc;
+	input [3:0] x;
+	inc = x + 4'd1;
+endfunction
+
+always @* ya = inc(a);
+always @* yb = inc(b);
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+
+# Per-generate conditional call sites.
+design -reset
+read_slang <<EOF
+module slice_mux #(parameter N = 3, W = 4) (
+	input logic [7:0] a [N],
+	input logic [3:0] b [N],
+	input logic en [N],
+	output logic [15:0] y [N]);
+function int offset_of;
+	input int lane;
+	input int pos;
+	offset_of = 32'(pos - 32'(lane * W) + 3);
+endfunction
+
+for (genvar s = 0; s < N; s++) begin : g
+	always_comb begin
+		y[s] = '0;
+		if (en[s])
+			y[s] = 16'(offset_of(s, 32'(a[s] - b[s])));
+	end
+end
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+
+# Function static locals and for loops.
+design -reset
+read_slang <<EOF
+module loop_and_locals(
+		input logic [31:0] d0, d1,
+		input logic [1:0] s0, s1,
+		input logic [6:0] k0, k1,
+		input logic g,
+		output logic [15:0] y0, y1,
+		output logic [31:0] z0, z1);
+function [15:0] pick_bytes;
+	input [31:0] data;
+	input [1:0] start;
+	pick_bytes = '0;
+	for (int i = 0; i < 4; i++) begin
+		if (i >= start && i < start + 2)
+			pick_bytes[15 - (i - start) * 8 -: 8] = data[31 - i * 8 -: 8];
+	end
+endfunction
+
+function [31:0] scramble;
+	input [31:0] data;
+	input [6:0] key;
+	logic [38:0] t0, t1;
+	begin
+		t0 = {data[31:26], key[6], data[25:0], key[5:0]};
+		t1 = t0 ^ (39'd1 << key[5:1]);
+		scramble = t1[38:7];
+	end
+endfunction
+
+always @* begin
+	y0 = pick_bytes(d0, s0);
+	z0 = scramble(d0, k0);
+end
+always @* begin
+	y1 = 16'd0;
+	z1 = 32'd0;
+	if (g) begin
+		y1 = pick_bytes(d1, s1);
+		z1 = scramble(d1, k1);
+	end
+end
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+
+# A second call site reading the first call's result.
+design -reset
+read_slang <<EOF
+module chained(input [7:0] a, input [7:0] s, output reg [7:0] y);
+function [7:0] f(input [7:0] op);
+	f = {op[3:0], op[7:4]};
+endfunction
+
+reg [7:0] w;
+always @* w = f(a);
+always @* y = f(w + s);
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+
+# Conditional always_comb call site.
+design -reset
+read_slang <<EOF
+module conditional_comb(input logic en, input logic [3:0] a, b,
+		output logic [3:0] y);
+function [3:0] add;
+	input [3:0] x;
+	input [3:0] z;
+	add = x + z;
+endfunction
+
+always_comb begin
+	y = b;
+	if (en)
+		y = add(a, b);
+end
+endmodule
+EOF
+check -assert
+select -assert-none t:$dlatch
+
+# Sequential call sites.
+design -reset
+read_slang <<EOF
+module static_function_seq(input logic clk, input logic [3:0] a, b,
+		output logic [3:0] ya, yb);
+function [3:0] inc;
+	input [3:0] x;
+	inc = x + 4'd1;
+endfunction
+
+always_ff @(posedge clk) begin
+	ya <= inc(a);
+	yb <= inc(b);
+end
+endmodule
+EOF
+check -assert
+async2sync
+check -assert
+select -assert-count 2 t:$dff

@@ -15,9 +15,7 @@
 #include <string>
 
 #include "backend_builder.h"
-#ifndef SLANG_MUX_LOWERING
-#include "cases.h"
-#endif
+#include "bitpattern.h"
 #include "slang/ast/ASTVisitor.h"
 #include "slang/ast/SemanticFacts.h"
 #include "slang/ast/Statement.h"
@@ -36,513 +34,45 @@ namespace slang_frontend {
 ValuePattern svint_to_pattern(NetlistContext &netlist, const slang::SVInt &svint, bool wildcard_x,
 		bool wildcard_z, slang::SourceLocation loc);
 
-#ifdef SLANG_MUX_LOWERING
-struct SwitchHelper
+static bool detect_bmux_criteria(
+		ir::Value dispatch, const std::vector<std::vector<ValuePattern>> &compares)
 {
-	using VariableState = ProceduralContext::VariableState;
-	ProceduralContext &context;
-	VariableState &vstate;
-	VariableState::Snapshot save_snap;
+	int width = (int)dispatch.size();
+	while (width > 0 && dispatch[width - 1] == Trit::S0)
+		width--;
+	if (width == 0)
+		return false;
 
-	ir::Value dispatch;
-	struct CaseInfo
-	{
-		std::vector<ValuePattern> compare;
-		ir::Net cond;
-	};
+	size_t no_of_covered_cases = 0;
+	for (auto &branch_compares : compares) {
+		if (branch_compares.empty())
+			break;
+		for (auto &pat : branch_compares) {
+			if ((int)pat.size() < width)
+				continue;
 
-	std::optional<CaseInfo> current_case_info;
-	std::vector<std::tuple<CaseInfo, VariableBits, ir::Value>> branch_updates;
-	bool finished = false;
-
-	// Enable coming from upstream of the current switch
-	ir::Net original_enabled;
-	// `original_enabled` with masking to account for already
-	// processed branches
-	ir::Net masked_enabled;
-
-	SwitchHelper(ProceduralContext &context, ir::Value signal,
-			[[maybe_unused]] const ast::Statement *statement = nullptr)
-		: context(context), vstate(context.vstate), dispatch(signal),
-		  original_enabled(context.enabled), masked_enabled(context.enabled)
-	{}
-
-	~SwitchHelper()
-	{
-		assert_invariant(!current_case_info.has_value());
-		assert_invariant(branch_updates.empty() || finished);
-	}
-
-	SwitchHelper(const SwitchHelper &) = delete;
-	SwitchHelper &operator=(const SwitchHelper &) = delete;
-	SwitchHelper(SwitchHelper &&other)
-		: context(other.context), vstate(other.vstate), dispatch(std::move(other.dispatch)),
-		  current_case_info(std::move(other.current_case_info)), finished(other.finished),
-		  original_enabled(other.original_enabled), masked_enabled(other.masked_enabled)
-	{
-		branch_updates.swap(other.branch_updates);
-		std::swap(save_snap, other.save_snap);
-		other.current_case_info = std::nullopt;
-		other.finished = false;
-	}
-
-	ir::Net compute_condition(NetlistContext &netlist, const std::vector<ValuePattern> &compare)
-	{
-		if (compare.empty())
-			return Trit::S1;
-
-		ir::Net cond = Trit::S0;
-		for (auto &pat : compare)
-			cond = netlist.LogicOr(cond, matches_pattern(netlist, pat, dispatch));
-		return cond;
-	}
-
-	void enter_branch(std::vector<ValuePattern> compare,
-			[[maybe_unused]] const ast::Statement *case_statement = nullptr)
-	{
-		auto &netlist = context.netlist;
-		save_snap = {};
-		vstate.save(save_snap);
-		assert_invariant(!current_case_info.has_value());
-		ir::Net cond = compute_condition(netlist, compare);
-		current_case_info = CaseInfo{compare, cond};
-		context.enabled = netlist.LogicAnd(masked_enabled, ir::Value(cond));
-	}
-
-	void exit_branch()
-	{
-		auto &netlist = context.netlist;
-		assert_invariant(current_case_info.has_value());
-		masked_enabled =
-				netlist.LogicAnd(masked_enabled, netlist.LogicNot(current_case_info->cond));
-		auto updates = vstate.restore(save_snap);
-		std::optional<CaseInfo> info;
-		info.swap(current_case_info);
-		branch_updates.push_back(std::make_tuple(*info, updates.first, updates.second));
-	}
-
-	void branch(std::vector<ValuePattern> compare, std::function<void()> f,
-			const ast::Statement *case_statement = nullptr)
-	{
-		if (compare.size() == 1 && compare[0].is_fully_def() && dispatch.is_fully_def() &&
-				dispatch != compare[0].to_value()) {
-			return;
-		}
-
-		enter_branch(compare, case_statement);
-		f();
-		exit_branch();
-	}
-
-	bool detect_full_case()
-	{
-		uint64_t full_width = dispatch.size();
-		uint64_t width = full_width;
-		while (width > 0 && dispatch[width - 1] == Trit::S0)
-			width--;
-		if (width == 0 || width > 16)
-			return false;
-
-		uint64_t total = uint64_t{1} << width;
-		std::vector<bool> covered(total, false);
-		for (auto &[case1, target, updates] : branch_updates) {
-			if (case1.compare.empty()) {
-				std::fill(covered.begin(), covered.end(), true);
-			} else {
-				for (auto &pat : case1.compare) {
-					if (pat.size() < width)
-						continue;
-
-					bool skip_pattern = false;
-					for (uint64_t i = width; i < pat.size(); i++) {
-						if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
-							skip_pattern = true;
-							break;
-						}
-					}
-					if (skip_pattern)
-						continue;
-
-					uint64_t base = 0;
-					uint64_t dc_mask = 0;
-
-					for (uint64_t i = 0; i < width; i++) {
-						auto bit = pat.bits[i];
-						if (bit.is_wildcard()) {
-							dc_mask |= ((uint64_t)1) << i;
-						} else if (pat.bits[i] == PatternBit(Trit::S1)) {
-							base |= ((uint64_t)1) << i;
-						} else if (pat.bits[i] == PatternBit(Trit::S0)) {
-							// do nothing
-						} else {
-							skip_pattern = true;
-						}
-					}
-					if (skip_pattern)
-						continue;
-
-					for (uint64_t dc_val = 0;; dc_val = (((dc_val | ~dc_mask) + 1) & dc_mask)) {
-						covered[base | dc_val] = true;
-						if (dc_val == dc_mask)
-							break;
-					}
+			bool skip_pattern = false;
+			for (int i = width; i < (int)pat.size(); i++) {
+				if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
+					if (!pat.bits[i].is_const())
+						return false;
+					skip_pattern = true;
+					break;
 				}
 			}
-		}
+			if (skip_pattern)
+				continue;
 
-		for (uint64_t i = 0; i < total; i++)
-			if (!covered[i])
+			if (!pat.is_fully_const())
 				return false;
 
-		return true;
-	}
-
-	bool detect_bmux_criteria()
-	{
-		int full_width = dispatch.size();
-		int width = full_width;
-		while (width > 0 && dispatch[width - 1] == Trit::S0)
-			width--;
-		if (width == 0)
-			return false;
-
-		size_t no_of_covered_cases = 0;
-		for (auto &[case1, _target, _updates] : branch_updates) {
-			if (case1.compare.empty()) {
-				break;
-			} else {
-				for (auto &pat : case1.compare) {
-					if (pat.size() < width)
-						continue;
-
-					bool skip_pattern = false;
-					for (int i = width; i < pat.size(); i++) {
-						if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
-							if (!pat.bits[i].is_const())
-								return false;
-							skip_pattern = true;
-							break;
-						}
-					}
-					if (skip_pattern)
-						continue;
-
-					if (!pat.is_fully_const())
-						return false;
-
-					no_of_covered_cases++;
-				}
-			}
+			no_of_covered_cases++;
 		}
-
-		return width <= 24 &&
-			   (no_of_covered_cases > (1 << 24) || ((no_of_covered_cases * 4) >> width) >= 1);
 	}
 
-	ir::Value emit_bmux(
-			NetlistContext &netlist, VariableChunk chunk, ir::Value background, bool full_case)
-	{
-		int full_width = dispatch.size();
-		int width = full_width;
-		while (width > 0 && dispatch[width - 1] == Trit::S0)
-			width--;
-		ir::Value bmux_a;
-
-		if (full_case)
-			bmux_a = ir::Net(Trit::Sx).repeat(background.width() << width);
-		else
-			bmux_a = background.repeat(1 << width);
-
-		for (auto it = branch_updates.rbegin(); it != branch_updates.rend(); it++) {
-			auto &[case1, target, updates] = *it;
-
-			ir::Value chunk_updated;
-			for (int i = 0; i < chunk.bitwidth(); i++) {
-				auto lb = std::lower_bound(target.begin(), target.end(), chunk[i]);
-				bool exists = (lb != target.end() && *lb == chunk[i]);
-				if (exists)
-					chunk_updated.append(updates[lb - target.begin()]);
-				else
-					chunk_updated.append(background[i]);
-			}
-
-			if (case1.compare.empty()) {
-				bmux_a = chunk_updated.repeat(1 << width);
-			} else {
-				for (auto &pat : case1.compare) {
-					if (pat.size() < width)
-						continue;
-
-					bool ignore_pattern = false;
-					for (int i = width; i < pat.size(); i++) {
-						if (pat.bits[i] != PatternBit(Trit::S0) && !pat.bits[i].is_wildcard()) {
-							assert(pat.bits[i].is_const());
-							ignore_pattern = true;
-							break;
-						}
-					}
-					if (ignore_pattern)
-						continue;
-
-					uint64_t base = 0;
-					uint64_t dc_mask = 0;
-
-					for (int i = 0; i < width; i++) {
-						auto bit = pat.bits[i];
-						if (bit.is_wildcard()) {
-							dc_mask |= ((uint64_t)1) << i;
-						} else if (pat.bits[i] == PatternBit(Trit::S1)) {
-							base |= ((uint64_t)1) << i;
-						} else if (pat.bits[i] == PatternBit(Trit::S0)) {
-							// do nothing
-						} else if (pat.bits[i] == PatternBit(Trit::Sx)) {
-							ignore_pattern = true;
-						} else {
-							// We should not reach this point
-							// with a non-constant pattern
-							assert_invariant(false && "unreachable");
-						}
-					}
-					if (ignore_pattern)
-						continue;
-
-					for (uint64_t dc_val = 0;; dc_val = (((dc_val | ~dc_mask) + 1) & dc_mask)) {
-						uint64_t base_idx = (base | dc_val) * chunk.bitwidth();
-						for (uint64_t offset = 0; offset < chunk.bitwidth(); offset++)
-							bmux_a[base_idx + offset] = chunk_updated[offset];
-						if (dc_val == dc_mask)
-							break;
-					}
-				}
-			}
-		}
-		return netlist.Bmux(bmux_a, dispatch.extract(0, width));
-	}
-
-	void finish(NetlistContext &netlist, bool full_case = false,
-			[[maybe_unused]] bool parallel_case = false)
-	{
-		if (!full_case)
-			full_case = detect_full_case();
-
-		VariableBits updated_anybranch;
-		for (auto &branch : branch_updates)
-			updated_anybranch.append(std::get<1>(branch));
-		updated_anybranch.sort_and_unify();
-
-		hashlib::pool<Variable> eos_variables;
-		auto &va = vstate.visible_assignments;
-		for (auto bit : updated_anybranch)
-			if (bit.variable.kind != Variable::Static && !va.count(bit))
-				eos_variables.insert(bit.variable);
-
-		ir::Value background;
-		for (auto chunk : updated_anybranch.chunks()) {
-			if (chunk.variable.kind != Variable::Static && eos_variables.count(chunk.variable)) {
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-					assert_invariant(!va.count(chunk[i]));
-				background.append(ir::Net(Trit::Sx).repeat(chunk.bitwidth()));
-				continue;
-			}
-			background.append(vstate.evaluate(netlist, chunk));
-			if (full_case)
-				vstate.set(chunk, ir::Net(Trit::Sx).repeat(chunk.bitwidth()));
-		}
-
-		if (detect_bmux_criteria()) {
-			int done = 0;
-			for (auto chunk : updated_anybranch.chunks()) {
-				if (eos_variables.count(chunk.variable)) {
-					done += chunk.bitwidth();
-					continue;
-				}
-
-				vstate.set(chunk, emit_bmux(netlist, chunk,
-										  background.extract(done, chunk.bitwidth()), full_case));
-				done += chunk.bitwidth();
-			}
-		} else {
-			for (auto it = branch_updates.rbegin(); it != branch_updates.rend(); it++) {
-				auto &[info, target, updates] = *it;
-
-				int done = 0;
-				for (auto chunk : updated_anybranch.chunks()) {
-					if (eos_variables.count(chunk.variable)) {
-						done += chunk.bitwidth();
-						continue;
-					}
-
-					ir::Value chunk_updated;
-					for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
-						auto lb = std::lower_bound(target.begin(), target.end(), chunk[i]);
-						bool exists = (lb != target.end() && *lb == chunk[i]);
-						if (exists)
-							chunk_updated.append(updates[lb - target.begin()]);
-						else
-							chunk_updated.append(background[done + i]);
-					}
-					vstate.set(chunk,
-							netlist.Mux(vstate.evaluate(netlist, chunk), chunk_updated, info.cond));
-					done += chunk.bitwidth();
-				}
-			}
-		}
-
-		context.enabled = original_enabled;
-		finished = true;
-	}
-};
-
-#else // non SLANG_MUX_LOWERING
-
-struct SwitchHelper
-{
-	Case *parent;
-	Case *&current_case;
-	Switch *sw;
-
-	using VariableState = ProceduralContext::VariableState;
-
-	VariableState &vstate;
-	VariableState::Snapshot save_snap;
-	std::vector<std::tuple<Case *, VariableBits, ir::Value>> branch_updates;
-	bool entered = false, finished = false;
-
-	SwitchHelper(
-			ProceduralContext &context, ir::Value signal, const ast::Statement *statement = nullptr)
-		: parent(context.current_case), current_case(context.current_case), vstate(context.vstate)
-	{
-		sw = parent->add_switch(signal);
-		sw->statement = statement;
-	}
-
-	~SwitchHelper()
-	{
-		assert_invariant(!entered);
-		assert_invariant(branch_updates.empty() || finished);
-	}
-
-	SwitchHelper(const SwitchHelper &) = delete;
-	SwitchHelper &operator=(const SwitchHelper &) = delete;
-	SwitchHelper(SwitchHelper &&other)
-		: parent(other.parent), current_case(other.current_case), sw(other.sw),
-		  vstate(other.vstate), entered(other.entered), finished(other.finished)
-	{
-		branch_updates.swap(other.branch_updates);
-		std::swap(save_snap, other.save_snap);
-		other.entered = false;
-		other.finished = false;
-	}
-
-	void enter_branch(std::vector<ValuePattern> compare,
-			[[maybe_unused]] const ast::Statement *case_statement = nullptr)
-	{
-		save_snap = {};
-		vstate.save(save_snap);
-		assert_invariant(!entered);
-		assert_invariant(current_case == parent);
-		current_case = sw->add_case(compare);
-		current_case->statement = case_statement;
-		entered = true;
-	}
-
-	void exit_branch()
-	{
-		assert_invariant(entered);
-		assert_invariant(current_case != parent);
-		Case *this_case = current_case;
-		current_case = parent;
-		entered = false;
-		auto updates = vstate.restore(save_snap);
-		branch_updates.push_back(std::make_tuple(this_case, updates.first, updates.second));
-	}
-
-	void branch(std::vector<ValuePattern> compare, std::function<void()> f,
-			const ast::Statement *case_statement = nullptr)
-	{
-		// TODO: extend detection
-		if (compare.size() == 1 && compare[0].is_fully_def() && sw->signal.is_fully_def() &&
-				sw->signal.raw() != lower_pattern(compare[0])) {
-			// dead branch
-			return;
-		}
-
-		enter_branch(compare, case_statement);
-		f();
-		exit_branch();
-	}
-
-	void finish(NetlistContext &netlist, bool full_case = false, bool parallel_case = false)
-	{
-		sw->full_case = full_case;
-		sw->parallel_case = parallel_case;
-
-		VariableBits updated_anybranch;
-		for (auto &branch : branch_updates)
-			updated_anybranch.append(std::get<1>(branch));
-		updated_anybranch.sort_and_unify();
-
-		// end-of-scope variables
-		hashlib::pool<Variable> eos_variables;
-
-		auto &va = vstate.visible_assignments;
-		for (auto bit : updated_anybranch)
-			if (bit.variable.kind != Variable::Static && !va.count(bit))
-				eos_variables.insert(bit.variable);
-
-		for (auto chunk : updated_anybranch.chunks()) {
-			if (chunk.variable.kind != Variable::Static && eos_variables.count(chunk.variable)) {
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-					assert_invariant(!va.count(chunk[i]));
-
-				continue;
-			}
-
-			std::string name_suggestion;
-			if (auto symbol = chunk.variable.get_symbol())
-				name_suggestion = RTLIL::unescape_id(netlist.id(*symbol)) + chunk.slice_text();
-
-			AttributeGuard guard(netlist);
-			if (sw->statement)
-				transfer_attrs(netlist, *sw->statement, guard);
-
-			ir::Value w_default = vstate.evaluate(netlist, chunk);
-			ir::Value w = netlist.add_placeholder_signal(chunk.bitwidth(), name_suggestion);
-			parent->aux_actions.push_back(RTLIL::SigSig(w, w_default));
-			vstate.set(chunk, w);
-		}
-
-		for (auto &branch : branch_updates) {
-			Case *rule;
-			VariableBits target;
-			ir::Value source;
-			std::tie(rule, target, source) = branch;
-
-			int done = 0;
-			for (auto chunk : target.chunks()) {
-				if (eos_variables.count(chunk.variable)) {
-					done += (int)chunk.bitwidth();
-					continue;
-				}
-
-				// get the wire (or some part of it) which we created up above
-				ir::Value target_w;
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
-					assert_invariant(va.count(chunk[i]));
-					target_w.append(va.at(chunk[i]));
-				}
-
-				rule->aux_actions.push_back(
-						RTLIL::SigSig(target_w, source.extract(done, (int)chunk.bitwidth())));
-				done += (int)chunk.bitwidth();
-			}
-		}
-
-		finished = true;
-	}
-};
-
-#endif
+	return width <= 24 &&
+		   (no_of_covered_cases > (1 << 24) || ((no_of_covered_cases * 4) >> width) >= 1);
+}
 
 static const ast::Statement *unwrap_statement(const ast::Statement *statement)
 {
@@ -561,8 +91,8 @@ static const ast::Statement *unwrap_statement(const ast::Statement *statement)
 	return statement;
 }
 
-struct StatementExecutor : public ast::ASTVisitor<StatementExecutor,
-		ast::VisitFlags::Statements | ast::VisitFlags::Bad>
+struct StatementExecutor
+	: public ast::ASTVisitor<StatementExecutor, ast::VisitFlags::Statements | ast::VisitFlags::Bad>
 {
 public:
 	NetlistContext &netlist;
@@ -575,6 +105,8 @@ public:
 		: netlist(context.netlist), context(context), eval(context.eval),
 		  unroll_limit(context.unroll_limit)
 	{}
+
+	bool active() const { return !context.state.known_unreachable(); }
 
 	void handle(const ast::ImmediateAssertionStatement &statement)
 	{
@@ -636,6 +168,9 @@ public:
 	{
 		ir::Value ret;
 
+		if (!active())
+			return ir::Net(Trit::Sx).repeat(call.type->getBitstreamWidth());
+
 		require(call, !call.isSystemCall());
 		auto subroutine = std::get<0>(call.subroutine);
 		auto arg_symbols = subroutine->getArguments();
@@ -680,9 +215,13 @@ public:
 			}
 
 			{
-				RegisterEscapeConstructGuard escape_guard(
-						context, EscapeConstructKind::FunctionBody, subroutine);
-				subroutine->getBody().visit(*this);
+				CFGJoinStaging return_node(context, context.state.predicate);
+				{
+					RegisterEscapeConstructGuard escape_guard(
+							context, EscapeConstructKind::FunctionBody, subroutine, return_node);
+					subroutine->getBody().visit(*this);
+					return_node.add_inedge(context.take_state());
+				}
 			}
 
 			for (int i = 0; i < (int)arg_symbols.size(); i++) {
@@ -732,32 +271,11 @@ public:
 
 	void handle(const ast::StatementList &list)
 	{
-		Variable disable = context.get_disable_flag();
-
-		std::vector<SwitchHelper> sw_stack;
-
 		for (auto &stmt : list.list) {
-			ir::Value disable_rv = disable ? context.substitute_rvalue(disable) : ir::Net(Trit::S0);
-			if (!disable_rv.is_fully_const()) {
-				auto &b = sw_stack.emplace_back(context, disable_rv, stmt);
-				b.enter_branch({Trit::S0}, stmt);
-
-				// From a semantical POV the following is a no-op, but it allows us to
-				// do more constant folding.
-				context.do_simple_assign(
-						slang::SourceLocation::NoLocation, disable, ir::Net(Trit::S0), true);
-			} else if (disable_rv.as_bool()) {
+			// Escapes terminate the current path; stop lowering the rest.
+			if (!active())
 				break;
-			} else {
-				assert_invariant(!disable_rv.as_bool());
-			}
-
 			stmt->visit(*this);
-		}
-
-		for (auto it = sw_stack.rbegin(); it != sw_stack.rend(); it++) {
-			it->exit_branch();
-			it->finish(netlist);
 		}
 	}
 
@@ -767,69 +285,45 @@ public:
 		require(cond, cond.conditions[0].pattern == NULL);
 
 		ir::Net condition = netlist.ReduceBool(eval(*cond.conditions[0].expr));
+		if (context.timing.kind == ProcessTiming::Initial && condition == Trit::Sx)
+			condition = Trit::S0;
+		CFGPathPredicate::Ptr base_predicate = context.state.predicate;
+		ProceduralState true_state = context.state.branch(condition);
+		ProceduralState false_state = context.take_state();
+		MuxCFGJoinStaging join(context, base_predicate, condition);
 
-		if (is_net_def(condition)) {
-			if (condition == Trit::S1) {
-				cond.ifTrue.visit(*this);
+		auto branch = [&](ProceduralState branch_state, const ast::Statement *stmt) {
+			if (branch_state.known_unreachable())
 				return;
-			} else if (condition == Trit::S0) {
-				if (cond.ifFalse)
-					cond.ifFalse->visit(*this);
-				return;
-			}
-			// fall through on Sx
-		}
+			context.state = std::move(branch_state);
+			if (stmt)
+				stmt->visit(*this);
+			join.add_inedge(context.take_state());
+		};
 
-		SwitchHelper b(context, condition, &cond);
-
-		b.branch({Trit::S1}, [&]() { cond.ifTrue.visit(*this); }, &cond.ifTrue);
-
-		if (cond.ifFalse) {
-			b.branch({}, [&]() { cond.ifFalse->visit(*this); }, cond.ifFalse);
-		}
-		b.finish(netlist);
-
-		// descend into an empty switch so we force action priority for follow-up statements
-		context.descend_into_empty_case();
+		branch(std::move(false_state), cond.ifFalse);
+		branch(std::move(true_state), &cond.ifTrue);
 	}
 
 	void handle(const ast::CaseStatement &stmt)
 	{
-		bool match_x, match_z;
 		using Condition = ast::CaseStatementCondition;
+
+		bool match_x = false, match_z = false;
 		switch (stmt.condition) {
-		case Condition::WildcardJustZ:
-			match_x = false;
-			match_z = true;
-			break;
-		case Condition::WildcardXOrZ: match_x = match_z = true; break;
-		default:                      match_x = match_z = false; break;
+		case Condition::WildcardJustZ: match_z = true; break;
+		case Condition::WildcardXOrZ:  match_x = match_z = true; break;
+		default:                       break;
 		}
 
 		ir::Value dispatch = eval(stmt.expr);
-		SwitchHelper b(context,
-				stmt.condition == ast::CaseStatementCondition::Inside ? ir::Net(Trit::S1)
-																	  : dispatch,
-				&stmt);
+		bool inside_case = stmt.condition == Condition::Inside;
+		bitpattern::BitPatternPool pattern_pool(dispatch);
 
-		bool full_case = false, parallel_case = false;
-		switch (stmt.check) {
-		case ast::UniquePriorityCheck::Priority: full_case = true; break;
-		case ast::UniquePriorityCheck::Unique:   full_case = parallel_case = true; break;
-		case ast::UniquePriorityCheck::Unique0:  parallel_case = true; break;
-		case ast::UniquePriorityCheck::None:     break;
-		}
-
-		for (auto item : stmt.items) {
+		auto prepare_compares = [&](const auto &item) {
 			std::vector<ValuePattern> compares;
 			for (auto expr : item.expressions) {
 				assert_invariant(expr);
-
-				if (stmt.condition == ast::CaseStatementCondition::Inside) {
-					require(stmt, stmt.expr.type->isIntegral());
-					compares.push_back(inside_comparison(eval, dispatch, *expr));
-					continue;
-				}
 
 				if (match_z || match_x) {
 					auto const_result = expr->eval(eval.const_);
@@ -844,72 +338,153 @@ public:
 
 				ValuePattern compare = eval(*expr);
 				if (match_x) {
-					for (auto &bit : compare.bits) {
-						if (bit == PatternBit(Trit::Sx)) {
+					for (auto &bit : compare.bits)
+						if (bit == PatternBit(Trit::Sx))
 							bit = PatternBit::wildcard();
-						}
-					}
 				}
 				assert_invariant(compare.size() == dispatch.size());
 				compares.push_back(compare);
 			}
 			require(stmt, !compares.empty());
-			b.branch(compares, [&]() { item.stmt->visit(*this); }, item.stmt);
+			return compares;
+		};
+
+		struct PreparedBranch
+		{
+			ir::Net cond;
+			const ast::Statement *body;
+		};
+		std::vector<PreparedBranch> branches;
+		std::vector<std::vector<ValuePattern>> branch_compares;
+
+		if (inside_case) {
+			// Not taking `inside` comparisons from the pattern pool is
+			// conservative: it keeps the pool non-empty so that an implicit
+			// fallthrough is still emitted when needed.
+			require(stmt, stmt.expr.type->isIntegral());
+			for (auto &item : stmt.items) {
+				ir::Net cond = Trit::S0;
+				for (auto expr : item.expressions) {
+					assert_invariant(expr);
+					cond = netlist.LogicOr(cond, inside_comparison(eval, dispatch, *expr));
+				}
+				branches.push_back({cond, item.stmt});
+				branch_compares.emplace_back();
+			}
+		} else {
+			for (auto &item : stmt.items) {
+				auto compares = prepare_compares(item);
+				std::vector<ValuePattern> surviving;
+				surviving.reserve(compares.size());
+				ir::Net cond = Trit::S0;
+				for (auto &pat : compares) {
+					if (!pattern_pool.take(pat))
+						continue;
+					cond = netlist.LogicOr(cond, matches_pattern(netlist, pat, dispatch));
+					surviving.push_back(std::move(pat));
+				}
+				if (surviving.empty())
+					continue;
+				branches.push_back({cond, item.stmt});
+				branch_compares.push_back(std::move(surviving));
+			}
 		}
+
+		auto has_attr = [&](std::string_view name) {
+			for (auto attr : netlist.compilation.getAttributes(stmt)) {
+				if (attr->name == name && !attr->getValue().isFalse())
+					return true;
+			}
+			return false;
+		};
+		bool full_case = stmt.check == ast::UniquePriorityCheck::Priority ||
+						 stmt.check == ast::UniquePriorityCheck::Unique || has_attr("full_case");
+		bool parallel_case = stmt.check == ast::UniquePriorityCheck::Unique ||
+							 stmt.check == ast::UniquePriorityCheck::Unique0 ||
+							 has_attr("parallel_case");
+
+		ProceduralState remaining_state = std::move(context.state);
+		CFGPathPredicate::Ptr base_predicate = remaining_state.predicate;
+		std::unique_ptr<CFGJoinStaging> join;
+		if (!inside_case && detect_bmux_criteria(dispatch, branch_compares)) {
+			join = std::make_unique<BmuxCFGJoinStaging>(context, base_predicate, dispatch);
+		} else if (parallel_case) {
+			join = std::make_unique<ParallelCFGJoinStaging>(context, base_predicate);
+		} else {
+			join = std::make_unique<CFGJoinStaging>(context, base_predicate);
+		}
+
+		size_t branch_count = 0;
+		auto branch = [&](ir::Net cond_net, const ast::Statement *body,
+							  const std::vector<ValuePattern> &compares, bool is_default) {
+			ProceduralState branch_state = remaining_state.branch(cond_net);
+			if (branch_state.known_unreachable())
+				return;
+			context.state = std::move(branch_state);
+			if (body)
+				body->visit(*this);
+			ProceduralState edge_state = context.take_state();
+			if (!edge_state.known_unreachable()) {
+				branch_count++;
+				join->add_inedge(std::move(edge_state), compares,
+						/* select for ParallelCFGJoinStaging, if in use */
+						is_default ? std::optional<ir::Net>{} : cond_net);
+			}
+		};
+
+		for (size_t i = 0; i < branches.size(); i++)
+			branch(branches[i].cond, branches[i].body, branch_compares[i], false);
 
 		if (stmt.defaultCase) {
-			b.branch(
-					std::vector<ValuePattern>{}, [&]() { stmt.defaultCase->visit(*this); },
-					stmt.defaultCase);
+			pattern_pool.take_all();
+			branch(Trit::S1, stmt.defaultCase, {}, true);
+		} else if ((!full_case && !pattern_pool.empty()) || branch_count == 0) {
+			// Unless a case is explicitly marked full case, it has a
+			// fallthrough arm. Even when it is full case, add a fallthrough
+			// arm when all of its arms were statically determined as
+			// unreachable to contain undefined behavior.
+			join->add_inedge(std::move(remaining_state), {}, std::nullopt);
 		}
-		b.finish(netlist, full_case, parallel_case);
-
-		context.descend_into_empty_case();
 	}
 
 	void handle_loop(
 			const ast::Statement &stmt, const ast::Statement &body, const ast::Expression *cond)
 	{
-		RegisterEscapeConstructGuard guard1(context, EscapeConstructKind::Loop, &stmt);
-		std::vector<SwitchHelper> sw_stack;
-		unroll_limit.enter_unrolling();
-		while (true) {
-			ir::Value cv = {Trit::S1};
-			if (cond)
-				cv = netlist.ReduceBool(eval(*cond));
-			ir::Value break_rv = context.substitute_rvalue(guard1.flag);
-			ir::Value joint_break = netlist.LogicOr(netlist.LogicNot(cv), break_rv);
+		CFGJoinStaging loop_exit(context, context.state.predicate);
+		{
+			RegisterEscapeConstructGuard guard1(
+					context, EscapeConstructKind::Loop, &stmt, loop_exit);
+			unroll_limit.enter_unrolling();
+			while (true) {
+				if (!active())
+					break;
 
-			if (!joint_break.is_fully_const()) {
-				auto &b = sw_stack.emplace_back(context, joint_break, &stmt);
-				b.enter_branch({Trit::S0}, &body);
+				ir::Net cv = cond ? netlist.ReduceBool(eval(*cond)) : ir::Net(Trit::S1);
 
-				// From a semantical POV the following is a no-op, but it allows us to
-				// do more constant folding.
-				context.do_simple_assign(
-						slang::SourceLocation::NoLocation, guard1.flag, ir::Net(Trit::S0), true);
-			} else if (joint_break.as_bool()) {
-				break;
-			} else {
-				assert_invariant(!joint_break.as_bool());
+				ProceduralState body_state = context.state.branch(cv);
+				loop_exit.add_inedge(context.take_state());
+
+				if (body_state.known_unreachable())
+					break;
+
+				{
+					CFGJoinStaging continue_node(context, body_state.predicate);
+					{
+						RegisterEscapeConstructGuard guard2(
+								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
+						context.state = std::move(body_state);
+						body.visit(*this);
+						continue_node.add_inedge(context.take_state());
+					}
+				}
+
+				if (!unroll_limit.unroll_tick(&stmt)) {
+					loop_exit.add_inedge(context.take_state());
+					break;
+				}
 			}
-
-			{
-				RegisterEscapeConstructGuard guard2(context, EscapeConstructKind::LoopBody, &stmt);
-				body.visit(*this);
-			}
-
-			if (!unroll_limit.unroll_tick(&stmt))
-				break;
+			unroll_limit.exit_unrolling();
 		}
-		unroll_limit.exit_unrolling();
-
-		for (auto it = sw_stack.rbegin(); it != sw_stack.rend(); it++) {
-			it->exit_branch();
-			it->finish(netlist);
-		}
-
-		context.descend_into_empty_case();
 	}
 
 	void handle(const ast::WhileLoopStatement &stmt) { handle_loop(stmt, stmt.body, &stmt.cond); }
@@ -926,52 +501,47 @@ public:
 			return;
 		}
 
-		RegisterEscapeConstructGuard guard1(context, EscapeConstructKind::Loop, &stmt);
+		CFGJoinStaging loop_exit(context, context.state.predicate);
+		{
+			RegisterEscapeConstructGuard guard1(
+					context, EscapeConstructKind::Loop, &stmt, loop_exit);
+			unroll_limit.enter_unrolling();
+			while (true) {
+				if (!active())
+					break;
 
-		std::vector<SwitchHelper> sw_stack;
-		unroll_limit.enter_unrolling();
-		while (true) {
-			ir::Value cv = netlist.ReduceBool(eval(*stmt.stopExpr));
+				ir::Net cv = netlist.ReduceBool(eval(*stmt.stopExpr));
 
-			if (!cv.is_fully_const()) {
-				auto &b = sw_stack.emplace_back(context, cv, &stmt);
-				b.enter_branch({Trit::S1}, &stmt.body);
-			} else if (!cv.as_bool()) {
-				break;
-			} else {
-				assert_invariant(cv.as_bool());
+				ProceduralState body_state = context.state.branch(cv);
+				loop_exit.add_inedge(context.take_state());
+
+				if (body_state.known_unreachable())
+					break;
+
+				{
+					CFGJoinStaging continue_node(context, body_state.predicate);
+					{
+						RegisterEscapeConstructGuard guard2(
+								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
+						context.state = std::move(body_state);
+						stmt.body.visit(*this);
+						continue_node.add_inedge(context.take_state());
+					}
+				}
+
+				if (!active())
+					break;
+
+				for (auto step : stmt.steps)
+					eval(*step);
+
+				if (!unroll_limit.unroll_tick(&stmt)) {
+					loop_exit.add_inedge(context.take_state());
+					break;
+				}
 			}
-
-			{
-				RegisterEscapeConstructGuard guard2(context, EscapeConstructKind::LoopBody, &stmt);
-				stmt.body.visit(*this);
-			}
-
-			ir::Value break_rv = context.substitute_rvalue(guard1.flag);
-
-			if (!break_rv.is_fully_const()) {
-				auto &b = sw_stack.emplace_back(context, break_rv, &stmt);
-				b.enter_branch({Trit::S0}, &stmt.body);
-			} else if (break_rv.as_bool()) {
-				break;
-			} else {
-				assert_invariant(!break_rv.as_bool());
-			}
-
-			for (auto step : stmt.steps)
-				eval(*step);
-
-			if (!unroll_limit.unroll_tick(&stmt))
-				break;
+			unroll_limit.exit_unrolling();
 		}
-		unroll_limit.exit_unrolling();
-
-		for (auto it = sw_stack.rbegin(); it != sw_stack.rend(); it++) {
-			it->exit_branch();
-			it->finish(netlist);
-		}
-
-		context.descend_into_empty_case();
 	}
 
 	void handle(const ast::ForeachLoopStatement &stmt)
@@ -981,9 +551,7 @@ public:
 					TritVector::from_int32(value), true);
 		};
 
-		std::vector<SwitchHelper> sw_stack;
 		std::vector<std::optional<int32_t>> loopVarStack(stmt.loopDims.size(), std::nullopt);
-		// Initialize loop vars ranges
 		for (size_t i = 0; i < stmt.loopDims.size(); ++i) {
 			auto loopDim = stmt.loopDims[i];
 			if (loopDim.loopVar && loopDim.range) {
@@ -995,79 +563,84 @@ public:
 		std::vector<slang::ast::ForeachLoopStatement::LoopDim> reversedDims(
 				stmt.loopDims.rbegin(), stmt.loopDims.rend());
 
-		RegisterEscapeConstructGuard guard1(context, EscapeConstructKind::Loop, &stmt);
-		unroll_limit.enter_unrolling();
-		while (true) {
-			{
-				RegisterEscapeConstructGuard guard2(context, EscapeConstructKind::LoopBody, &stmt);
-				stmt.body.visit(*this);
-			}
-
-			ir::Value break_rv = context.substitute_rvalue(guard1.flag);
-
-			if (!break_rv.is_fully_const()) {
-				auto &b = sw_stack.emplace_back(context, break_rv, &stmt);
-				b.enter_branch({Trit::S0}, &stmt.body);
-			} else if (break_rv.as_bool()) {
-				break;
-			} else {
-				assert_invariant(!break_rv.as_bool());
-			}
-
-			bool doBreak = true;
-			for (size_t i = 0; i < loopVarStack.size(); ++i) {
-				if (!loopVarStack[i])
-					continue;
-
-				if (*loopVarStack[i] != reversedDims[i].range->right) {
-					*loopVarStack[i] = *loopVarStack[i] > reversedDims[i].range->right
-											   ? *loopVarStack[i] - 1
-											   : *loopVarStack[i] + 1;
-					doBreak = false;
+		CFGJoinStaging loop_exit(context, context.state.predicate);
+		{
+			RegisterEscapeConstructGuard guard1(
+					context, EscapeConstructKind::Loop, &stmt, loop_exit);
+			unroll_limit.enter_unrolling();
+			while (true) {
+				if (!active())
 					break;
-				} else if (i != loopVarStack.size() - 1) {
-					bool nextDimFound = false;
-					size_t j = i + 1;
-					for (; j < loopVarStack.size(); ++j) {
-						if (loopVarStack[j] && *loopVarStack[j] != reversedDims[j].range->right) {
-							nextDimFound = true;
+
+				{
+					CFGJoinStaging continue_node(context, context.state.predicate);
+					{
+						RegisterEscapeConstructGuard guard2(
+								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
+						stmt.body.visit(*this);
+						continue_node.add_inedge(context.take_state());
+					}
+				}
+
+				if (!active())
+					break;
+
+				bool doBreak = true;
+				for (size_t i = 0; i < loopVarStack.size(); ++i) {
+					if (!loopVarStack[i])
+						continue;
+
+					if (*loopVarStack[i] != reversedDims[i].range->right) {
+						*loopVarStack[i] = *loopVarStack[i] > reversedDims[i].range->right
+												   ? *loopVarStack[i] - 1
+												   : *loopVarStack[i] + 1;
+						doBreak = false;
+						break;
+					} else if (i != loopVarStack.size() - 1) {
+						bool nextDimFound = false;
+						size_t j = i + 1;
+						for (; j < loopVarStack.size(); ++j) {
+							if (loopVarStack[j] &&
+									*loopVarStack[j] != reversedDims[j].range->right) {
+								nextDimFound = true;
+								break;
+							}
+						}
+
+						if (nextDimFound) {
+							*loopVarStack[j] = *loopVarStack[j] > reversedDims[j].range->right
+													   ? *loopVarStack[j] - 1
+													   : *loopVarStack[j] + 1;
+							doBreak = false;
+							for (size_t k = 0; k < j; ++k) {
+								if (loopVarStack[k])
+									*loopVarStack[k] = reversedDims[k].range->left;
+							}
+
 							break;
 						}
 					}
+				}
 
-					if (nextDimFound) {
-						*loopVarStack[j] = *loopVarStack[j] > reversedDims[j].range->right
-												   ? *loopVarStack[j] - 1
-												   : *loopVarStack[j] + 1;
-						doBreak = false;
-						for (size_t k = 0; k < j; ++k) {
-							if (loopVarStack[k])
-								*loopVarStack[k] = reversedDims[k].range->left;
-						}
+				if (doBreak) {
+					loop_exit.add_inedge(context.take_state());
+					break;
+				}
 
-						break;
+				for (size_t i = 0; i < loopVarStack.size(); ++i) {
+					if (loopVarStack[i]) {
+						auto currDim = reversedDims[i];
+						set_iterator_value(*currDim.loopVar, *loopVarStack[i]);
 					}
 				}
-			}
 
-			for (size_t i = 0; i < loopVarStack.size(); ++i) {
-				if (loopVarStack[i]) {
-					auto currDim = reversedDims[i];
-					set_iterator_value(*currDim.loopVar, *loopVarStack[i]);
+				if (!unroll_limit.unroll_tick(&stmt)) {
+					loop_exit.add_inedge(context.take_state());
+					break;
 				}
 			}
-
-			if (doBreak || !unroll_limit.unroll_tick(&stmt))
-				break;
+			unroll_limit.exit_unrolling();
 		}
-		unroll_limit.exit_unrolling();
-
-		for (auto it = sw_stack.rbegin(); it != sw_stack.rend(); it++) {
-			it->exit_branch();
-			it->finish(netlist);
-		}
-
-		context.descend_into_empty_case();
 	}
 
 	void handle(const ast::EmptyStatement &) {}

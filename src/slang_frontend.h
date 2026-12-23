@@ -6,7 +6,12 @@
 //
 // clang-format off
 #pragma once
+#include <functional>
 #include <variant>
+#include <vector>
+#include <memory>
+#include <limits>
+#include <cassert>
 #include <tuple>
 #include <cstdint>
 #include <string_view>
@@ -16,6 +21,7 @@
 #include <set>
 #include <stdexcept>
 #include "ir.h"
+#include "persistent_map.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Scope.h"
 #include "slang/ast/SemanticFacts.h"
@@ -126,7 +132,6 @@ template <typename T> IdString lookup_id(T *, std::string_view name)
 #endif
 
 // only used for Yosys lowering
-struct Case;
 
 #else // SLANG_NO_YOSYS
 
@@ -149,6 +154,7 @@ inline void log_debug(const char*, ...)
 namespace ast = ::slang::ast;
 struct NetlistContext;
 class ProceduralContext;
+class CFGJoinStaging;
 class RegisterEscafeConstructGuard;
 class EnterAutomaticScopeGuard;
 class VariableBits;
@@ -305,48 +311,195 @@ public:
 };
 // clang-format off
 
+// Variables are created by `VariableIndex`, which gives each one a range of bit
+// numbers. Variables, and their bits, are ordered by these numbers. Neither may
+// be compared across different netlists.
 class Variable {
 public:
 	enum Kind {
 		Static,
 		Local,
-		EscapeFlag,
 		Dummy,
 		Invalid
 	} kind;
-
-	static Variable from_symbol(const ast::ValueSymbol *symbol, int depth=-1);
-	static Variable escape_flag(int id);
-	static Variable dummy(uint64_t width);
 
 	Variable();
 	const ast::ValueSymbol *get_symbol() const;
 	uint64_t bitwidth() const;
 	explicit operator bool() const;
 
-	bool operator==(const Variable &other) const { return hash_label() == other.hash_label(); }
-	bool operator<(const Variable &other) const;
+	// Number of the first bit of this variable
+	uint64_t base() const { return base_; }
 
-	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const { h.eat(hash_label()); return h; }
+	bool operator==(const Variable &other) const { return base_ == other.base_; }
+	bool operator<(const Variable &other) const { return base_ < other.base_; }
+
+	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const { h.eat(base_); return h; }
 	std::string text() const;
 
 private:
 	union {
 		const ast::ValueSymbol *symbol;
 		uint64_t width;
-		int id;
 	};
 	int depth = 0;
-
-	Variable(enum Kind kind, const ast::ValueSymbol *symbol, int depth);
-	Variable(enum Kind kind, const ast::Statement *statement, int depth);
-	Variable(enum Kind kind, uint64_t width);
-
-	typedef std::tuple<int, void *, uint64_t> HashLabel;
-	HashLabel hash_label() const;
+	uint64_t base_ = std::numeric_limits<uint64_t>::max();
 
 public:
 	bool is_special_net();
+
+	friend class VariableIndex;
+};
+
+struct VariableBit
+{
+	Variable variable;
+	uint64_t offset;
+
+	typedef std::tuple<Variable, uint64_t> Label;
+	Label label() const { return std::make_tuple(variable, offset); }
+
+	bool operator==(const VariableBit &other) const { return label() == other.label(); }
+	bool operator<(const VariableBit &other) const { return label() < other.label(); }
+#if YS_HASHING_VERSION >= 1
+	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const
+	{
+		h.eat(label());
+		return h;
+	}
+#else
+	int hash() const { return hashlib::hash_ops<Label>::hash(label()); }
+#endif
+
+	std::string index_text() const;
+	std::string text() const;
+};
+
+// Creates the variables of a netlist, returning the same variable whenever asked
+// for the same one again
+class VariableIndex {
+public:
+	// `depth` tells apart instances of an automatic variable, and is only to be
+	// passed for those
+	Variable from_symbol(const ast::ValueSymbol *symbol, int depth = -1);
+
+	// Stands in for bits which do not exist
+	Variable dummy(uint64_t width);
+
+	// The bit with the given number
+	VariableBit bit(uint64_t number) const;
+
+private:
+	using Key = std::tuple<int, const void *, uint64_t>;
+
+	Variable number(Variable variable, const Key &key);
+
+	hashlib::dict<Key, uint64_t> bases;
+	// In the order of numbering
+	std::vector<Variable> numbered;
+	uint64_t end = 0;
+};
+
+// A map from variable bits to values, to hold the state of a procedural path.
+//
+// It behaves as an ordinary map with value semantics. Copying takes constant
+// time, and the cost of comparing copies of a map, as well as the memory they
+// take up, grow with what was written since copying, not with their size.
+template<typename V>
+class VariableBitMap
+{
+public:
+	explicit VariableBitMap(const VariableIndex &index) : index(&index) {}
+
+	// The returned pointer is valid until the map is next modified
+	const V *find(const VariableBit &bit) const { return map.find(number(bit)); }
+	bool contains(const VariableBit &bit) const { return find(bit) != nullptr; }
+	void set(const VariableBit &bit, V value) { map.set(number(bit), std::move(value)); }
+	void erase(const VariableBit &bit) { map.erase(number(bit)); }
+
+	// All bits with an entry, in `VariableBit` order
+	std::vector<VariableBit> keys() const
+	{
+		std::vector<VariableBit> ret;
+		map.for_each([&](uint64_t number, const V &) { ret.push_back(index->bit(number)); });
+		return ret;
+	}
+
+	// The bits whose entry is not the same in all of `maps`, be it in presence or
+	// in value, in `VariableBit` order. The maps must be of the same netlist.
+	static std::vector<VariableBit> differences(const std::vector<const VariableBitMap *> &maps)
+	{
+		std::vector<const PersistentMap<V> *> underlying;
+		for (auto other : maps)
+			underlying.push_back(&other->map);
+
+		std::vector<VariableBit> ret;
+		PersistentMap<V>::for_each_difference(underlying,
+				[&](uint64_t number) { ret.push_back(maps.front()->index->bit(number)); });
+		return ret;
+	}
+
+private:
+	static uint64_t number(const VariableBit &bit) { return bit.variable.base() + bit.offset; }
+
+	const VariableIndex *index;
+	PersistentMap<V> map;
+};
+
+using VariableBitSet = VariableBitMap<std::monostate>;
+
+struct CFGPathPredicate {
+	using Ptr = std::shared_ptr<const CFGPathPredicate>;
+
+	Ptr parent;
+	ir::Net condition;
+	ir::Net enable;
+
+	CFGPathPredicate(Ptr parent_, ir::Net condition, ir::Net enable)
+		: parent(std::move(parent_)), condition(condition), enable(enable)
+	{}
+
+	static Ptr root();
+	static Ptr unreachable();
+};
+
+struct ProceduralState {
+	NetlistContext &netlist;
+	CFGPathPredicate::Ptr predicate;
+	// Value of each bit as seen by the code on this path
+	VariableBitMap<ir::Net> visible_assignments;
+	// Static bits which may have been assigned, with the value made up of the
+	// assignments alone, X standing for anything else. The stored value (as
+	// opposed to the presence of an entry, which marks the bit as may-assigned)
+	// only has meaning under comb_like_process, where it forms the secondary mux
+	// network, see handle_comb_like_process.
+	VariableBitMap<ir::Net> secondary_assignments;
+	// Static bits which have been assigned on every path leading here
+	VariableBitSet def_assigned;
+
+	explicit ProceduralState(NetlistContext &netlist);
+	ProceduralState(const ProceduralState &) = delete;
+	ProceduralState &operator=(const ProceduralState &) = delete;
+	ProceduralState(ProceduralState &&other) = default;
+	ProceduralState &operator=(ProceduralState &&other)
+	{
+		assert(&netlist == &other.netlist);
+		predicate = std::move(other.predicate);
+		visible_assignments = std::move(other.visible_assignments);
+		secondary_assignments = std::move(other.secondary_assignments);
+		def_assigned = std::move(other.def_assigned);
+		return *this;
+	}
+
+	ir::Net enable() const { return predicate->enable; }
+	bool known_unreachable() const { return enable() == Trit::S0; }
+
+	ProceduralState clone() const;
+	ProceduralState branch(ir::Net condition);
+
+	void set(VariableBits lhs, ir::Value value);
+	ir::Value evaluate(NetlistContext &netlist, VariableBits vbits);
+	ir::Value evaluate(NetlistContext &netlist, VariableChunk vchunk);
 };
 
 struct EvalContext {
@@ -477,22 +630,18 @@ public:
 	// and reinterpret the timing within synchronous/asynchronous branches
 	bool timing_matches_process = true;
 
+	// Set for always_comb/always_latch/always @(*) processes, whose drivers
+	// are combinational latch/direct-driver logic rather than flops.
+	bool comb_like_process = false;
+
 	EvalContext eval;
 	int effects_priority = 0;
-
-#ifndef SLANG_MUX_LOWERING
-	std::unique_ptr<Case> root_case;
-	Case *current_case;
-#else
-	ir::Net enabled = Trit::S1;
-#endif
 
 	// only used when timing.kind==ProcessTiming::Initial
 	hashlib::dict<VariableBit, Trit> initial_locals_state;
 	std::vector<ir::WritePort *> preceding_memwr;
 
 private:
-	int flag_counter = 0;
 	hashlib::dict<Variable, slang::SourceLocation> seen_blocking_assignment;
 	hashlib::dict<Variable, slang::SourceLocation> seen_nonblocking_assignment;
 
@@ -503,16 +652,13 @@ public:
 	// used to inherit the variable state and effect sequencing of another
 	// ProceduralContext without inheriting the ProcessTiming
 	void inherit_state(ProceduralContext &other);
-#ifndef SLANG_MUX_LOWERING
-	void copy_case_tree_into(RTLIL::CaseRule &rule);
-#endif
 	VariableBits all_driven();
 
-	// Return an enable signal for the current case node
-	ir::Net case_enable();
+	// Move out the current state and leave an unreachable state behind.
+	ProceduralState take_state();
 
-	// Action priority barrier: creates a trivial empty switch/case
-	void descend_into_empty_case();
+	// Return an enable signal for the current procedural path
+	ir::Net case_enable();
 
 #ifndef SLANG_NO_YOSYS
 	// For $check, $print cells
@@ -526,9 +672,12 @@ public:
 
 public:
 	struct EscapeFrame {
-		// A virtual variable: initialized to zero but assigned one once
-		// we are escaping via this or an upper level escape construct
-		Variable flag;
+		// The node that receives the current state when escaping through
+		// this construct.
+		CFGJoinStaging *target = nullptr;
+
+		// Index of this frame in the escape stack.
+		int depth = 0;
 
 		// Non-zero if this is a function
 		const ast::SubroutineSymbol *subroutine = nullptr;
@@ -542,38 +691,208 @@ public:
 
 	using EscapeConstructKind = EscapeFrame::EscapeConstructKind;
 
-	Variable get_disable_flag();
 	const ast::SubroutineSymbol *get_current_subroutine();
 	void signal_escape(slang::SourceLocation loc, EscapeConstructKind kind);
 
 private:
 	std::vector<EscapeFrame> escape_stack;
+	int seen_escapes = std::numeric_limits<int>::max();
 
 public:
-	struct VariableState {
-		using Map = hashlib::dict<VariableBit, ir::Net>;
+	ProceduralState state;
 
-		Map visible_assignments;
+	// Variable bits whose pre-assignment value can actually be observed on a
+	// reachable path. Their background placeholder is connected to the static
+	// signal, and their comb output is taken from the secondary assignment-only
+	// mux network.
+	hashlib::pool<VariableBit> old_observable;
+	// Background placeholders allocated on demand when path merging or masked
+	// assignment needs a value for an unassigned static bit. There is one signal
+	// per variable, of which only the bits in `placeholder_bits` are in use.
+	hashlib::dict<Variable, ir::Value> placeholders;
+	hashlib::pool<VariableBit> placeholder_bits;
+	// Condition under which at least one explicit assignment to the bit
+	// happened; used as the latch enable.
+	hashlib::dict<VariableBit, ir::Net> assign_enables;
 
-		void set(VariableBits lhs, ir::Value value);
-		ir::Value evaluate(NetlistContext &netlist, VariableBits vbits);
-		ir::Value evaluate(NetlistContext &netlist, VariableChunk vchunk);
+	bool may_assigned(const VariableBit &bit) const
+	{
+		return state.secondary_assignments.contains(bit);
+	}
 
-		struct Snapshot {
-			Map revert;
-			hashlib::pool<VariableBit> revert_erase;
-		};
+	bool def_assigned(const VariableBit &bit) const
+	{
+		return state.def_assigned.contains(bit);
+	}
 
-		void save(Snapshot &snap);
-		std::pair<VariableBits, ir::Value> restore(Snapshot &snap);
+	ir::Net placeholder(const VariableBit &bit);
+	ir::Net assign_enable(const VariableBit &bit);
+	void record_assignment(const VariableBits &lvalue, const ir::Value &mask, ir::Net enabled);
+	void record_secondary_assignment(
+			const VariableBits &lvalue, const ir::Value &unmasked_rvalue, const ir::Value &mask);
+	void materialize_placeholders(const VariableBits &bits);
+	void finalize_placeholders();
 
-	private:
-		Snapshot pending;
-	};
-
-	VariableState vstate;
-
+	friend class EscapeTripwire;
+	friend class CFGJoinStaging;
 	friend class RegisterEscapeConstructGuard;
+};
+
+class EscapeTripwire {
+public:
+	explicit EscapeTripwire(ProceduralContext &context);
+	~EscapeTripwire();
+
+	bool engaged() const { return context.seen_escapes < threshold; }
+
+private:
+	ProceduralContext &context;
+	int saved_seen_escapes;
+	int threshold;
+};
+
+inline bool is_net_const(ir::Net net)
+{
+	return net == Trit::S0 || net == Trit::S1 || net == Trit::Sx;
+}
+
+inline bool is_net_def(ir::Net net)
+{
+	return net == Trit::S0 || net == Trit::S1;
+}
+
+// A single bit position in a match pattern: either a concrete net or a wildcard
+struct PatternBit
+{
+	enum Kind { Concrete, Wildcard } kind;
+	ir::Net net; // meaningful only when kind == Concrete
+
+	PatternBit() : kind(Wildcard) {}
+	PatternBit(ir::Net n) : kind(Concrete), net(n) {}
+	static PatternBit wildcard() { return {}; }
+	bool is_wildcard() const { return kind == Wildcard; }
+	bool is_const() const { return kind == Wildcard || is_net_const(net); }
+	bool operator==(const PatternBit &o) const
+	{
+		if (kind != o.kind)
+			return false;
+		return kind == Wildcard || net == o.net;
+	}
+	bool operator!=(const PatternBit &o) const { return !(*this == o); }
+};
+
+// A match pattern: sequence of PatternBit, used in case compare expressions and `inside` operators
+struct ValuePattern
+{
+	std::vector<PatternBit> bits;
+
+	ValuePattern() {}
+	ValuePattern(ir::Net n) : bits{PatternBit(n)} {}
+	ValuePattern(Trit t) : bits{PatternBit(ir::Net(t))} {}
+
+	// All-concrete pattern from an ir::Value (no wildcards)
+	ValuePattern(ir::Value v)
+	{
+		bits.reserve(v.size());
+		for (uint64_t i = 0; i < v.size(); i++)
+			bits.push_back(PatternBit(v[i]));
+	}
+
+	uint64_t size() const { return bits.size(); }
+	bool empty() const { return bits.empty(); }
+
+	bool is_fully_concrete() const;
+	bool is_fully_def() const;
+	bool is_fully_const() const;
+	ir::Value to_value() const;
+};
+
+// Stages incoming CFG edges; their states are merged when the join is
+// destroyed.
+class CFGJoinStaging {
+public:
+	CFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate);
+	virtual ~CFGJoinStaging();
+
+	void add_inedge(ProceduralState state);
+	virtual void add_inedge(ProceduralState state,
+			[[maybe_unused]] const std::vector<ValuePattern> &compares,
+			[[maybe_unused]] std::optional<ir::Net> select = std::nullopt)
+	{
+		add_inedge(std::move(state));
+	}
+
+
+	CFGJoinStaging(const CFGJoinStaging &) = delete;
+	CFGJoinStaging &operator=(const CFGJoinStaging &) = delete;
+
+protected:
+	ProceduralContext &context;
+	CFGPathPredicate::Ptr base_predicate;
+	std::vector<ProceduralState> inedges;
+	bool finalized = false;
+	EscapeTripwire escape_tripwire;
+
+	virtual ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values, const std::vector<ir::Net> &path_selects);
+	void finalize();
+};
+
+// Join for parallel case arms: each inedge optionally supplies a select signal
+// for the Pmux; an inedge without a select is the background (default) value.
+class ParallelCFGJoinStaging : public CFGJoinStaging {
+public:
+	using CFGJoinStaging::CFGJoinStaging;
+	~ParallelCFGJoinStaging() override;
+
+	using CFGJoinStaging::add_inedge;
+	void add_inedge(ProceduralState state, const std::vector<ValuePattern> &compares,
+			std::optional<ir::Net> select = std::nullopt) override;
+
+protected:
+	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values,
+			const std::vector<ir::Net> &path_selects) override;
+
+private:
+	std::vector<std::optional<ir::Net>> inedge_selects;
+};
+
+// Join for emitting a two-way Mux from if/else
+class MuxCFGJoinStaging : public CFGJoinStaging {
+public:
+	MuxCFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate,
+			ir::Net condition);
+	~MuxCFGJoinStaging() override;
+
+protected:
+	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values,
+			const std::vector<ir::Net> &path_selects) override;
+
+private:
+	ir::Net condition;
+};
+
+// Join for dense constant-pattern case statements, emits via Bmux
+class BmuxCFGJoinStaging : public CFGJoinStaging {
+public:
+	BmuxCFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate,
+			ir::Value dispatch);
+	~BmuxCFGJoinStaging() override;
+
+	using CFGJoinStaging::add_inedge;
+	void add_inedge(ProceduralState state, const std::vector<ValuePattern> &compares,
+			std::optional<ir::Net> select = std::nullopt) override;
+
+protected:
+	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
+			const std::vector<ir::Value> &values,
+			const std::vector<ir::Net> &path_selects) override;
+
+private:
+	ir::Value dispatch;
+	std::vector<std::vector<ValuePattern>> inedge_compares;
 };
 
 using EscapeConstructKind = ProceduralContext::EscapeFrame::EscapeConstructKind;
@@ -584,14 +903,13 @@ class RegisterEscapeConstructGuard {
 public:
 	RegisterEscapeConstructGuard(ProceduralContext &context,
 								 EscapeConstructKind kind,
-								 const ast::SubroutineSymbol *subroutine);
+								 const ast::SubroutineSymbol *subroutine,
+								 CFGJoinStaging &target);
 	RegisterEscapeConstructGuard(ProceduralContext &context,
 								 EscapeConstructKind kind,
-								 const ast::Statement *statement);
+								 const ast::Statement *statement,
+								 CFGJoinStaging &target);
 	~RegisterEscapeConstructGuard();
-
-	// Variable which signals we are escaping
-	const Variable flag;
 
 private:
 	ProceduralContext &context;
@@ -626,6 +944,19 @@ struct BackendGraphBuilderBase {
 	virtual ir::Value Shiftx(ir::Value a, ir::Value s, bool s_signed, uint64_t result_width) = 0;
 
 	virtual ir::Value Mux(ir::Value a, ir::Value b, ir::Net s) = 0;
+
+	// Parallel mux. `a` is the default word, `b` contains `s.size()`
+	// words, and `s` selects between them. On a multi-hot `s` signal the
+	// output is `X`.
+	virtual ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s)
+	{
+		assert(b.size() == a.size() * s.size());
+		ir::Value ret = a;
+		unsigned width = a.size();
+		for (int i = (int)s.size() - 1; i >= 0; i--)
+			ret = Mux(ret, b.extract(i * width, width), s[i]);
+		return ret;
+	}
 
     // Create a placeholder signal which will be connected to a driver using `connect` later
 	virtual ir::Value add_placeholder_signal(uint64_t width, std::string_view name_suggestion=""sv, bool public_name=false) = 0;
@@ -702,6 +1033,8 @@ struct BackendGraphBuilderBase {
 				   const ir::Net set, const ir::Net clear, const ir::Value &d, const ir::Value &q,
 				   bool clk_polarity = true, bool set_polarity = true, bool clear_polarity = true,
 				   bool set_over_clear = true) = 0;
+	virtual void add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+				   const ir::Value &q, bool en_polarity = true) = 0;
 };
 
 struct BackendGraphBuilder;
@@ -723,7 +1056,12 @@ struct GraphBuilder {
 	ir::Net LogicAnd(ir::Value a, ir::Value b);
 	ir::Net LogicOr(ir::Value a, ir::Value b);
 	ir::Net LogicNot(ir::Value a);
+	// Bitwise operations which fold constants away bit by bit. The bits needing a
+	// gate share a single cell, adjacent bits with equal inputs a single bit of it.
+	ir::Value And(ir::Value a, ir::Value b);
+	ir::Value Or(ir::Value a, ir::Value b);
 	ir::Value Mux(ir::Value a, ir::Value b, ir::Net s);
+	ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s);
 	ir::Value Neg(ir::Value a, bool signed_);
 	ir::Value Not(ir::Value a);
 	ir::Value Unop(ast::UnaryOperator op, ir::Value a, bool a_signed, uint64_t y_width);
@@ -734,6 +1072,11 @@ struct GraphBuilder {
 	ir::Value OneHot0(ir::Value sig, uint64_t result_width);
 	ir::Value Clog2(ir::Value sig, uint64_t result_width);
 
+private:
+	ir::Value FoldedBitwise(
+			ast::BinaryOperator op, Trit identity, const ir::Value &a, const ir::Value &b);
+
+public:
 	void add_input(std::string_view name, ir::Value signal);
 	void add_output(std::string_view name, ir::Value signal);
 	void add_instance(std::string_view cell_type, std::vector<BackendGraphBuilderBase::PortConnection> ports);
@@ -756,6 +1099,8 @@ struct GraphBuilder {
 				   const ir::Net set, const ir::Net clear, const ir::Value &d, const ir::Value &q,
 				   bool clk_polarity = true, bool set_polarity = true, bool clear_polarity = true,
 				   bool set_over_clear = true);
+	void add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+				   const ir::Value &q, bool en_polarity = true);
 
     // Create a placeholder signal which will be connected to a driver using `connect` later
 	ir::Value add_placeholder_signal(uint64_t width, std::string_view name_suggestion=""sv, bool public_name=false);
@@ -806,6 +1151,7 @@ struct SynthesisSettings {
 	std::optional<bool> ast_compilation_only;
 	std::optional<bool> no_default_translate_off;
 	std::optional<bool> allow_dual_edge_ff;
+	std::optional<bool> allow_always_comb_latches;
 	std::optional<bool> no_synthesis_define;
 	std::optional<bool> formal;
 	std::optional<UdpHandleMode> udp_handling;
@@ -841,6 +1187,7 @@ struct SynthesisSettings {
 
 struct SynthesisSettings;
 struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
+	VariableIndex variables;
 	SynthesisSettings &settings;
 	ast::Compilation &compilation;
 	const slang::SourceManager &source_mgr();
@@ -866,6 +1213,23 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	const ir::Value &wire(const ast::Symbol &sym);
 	ir::Value convert_static(VariableBits bits);
 
+	using DeferredDriverFn = std::function<void(ir::Value)>;
+	struct DeferredDriver {
+		uint64_t base;
+		uint64_t length;
+		DeferredDriverFn emit;
+	};
+
+	// Function-local static variables (including formal arguments and the
+	// implicit return value) get their signal and drivers materialized lazily,
+	// only when their signal is actually read. Without a reader the values are
+	// only used through procedural state inside inlined function calls.
+	bool is_deferred_symbol(const ast::ValueSymbol &sym) const;
+	void emit_or_defer_driver(const VariableChunk &chunk, const ast::Symbol *attr_source,
+			DeferredDriverFn emit);
+	void flush_deferred_drivers(const ast::Symbol *symbol, ir::Value signal);
+	hashlib::dict<const ast::Symbol*, std::vector<DeferredDriver>> deferred_drivers;
+
 	hashlib::dict<const ast::Symbol*, ir::Memory *> emitted_mems;
 
 	// Used to implement modports on `realm`, populated in `prepare_interface_ports`
@@ -885,6 +1249,7 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 
 	// Initial variable state
 	hashlib::dict<VariableBit, Trit> initial_state;
+
 
 	// Flag to disable elaboration; we set this when `scopes_remap` is
 	// incomplete due to prior errors
@@ -926,62 +1291,6 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	const std::optional<TritVector> convert_const(const slang::ConstantValue &constval, slang::SourceLocation loc);
 
 	void prepare_interface_ports();
-};
-
-inline bool is_net_const(ir::Net net)
-{
-	return net == Trit::S0 || net == Trit::S1 || net == Trit::Sx;
-}
-
-inline bool is_net_def(ir::Net net)
-{
-	return net == Trit::S0 || net == Trit::S1;
-}
-
-// A single bit position in a match pattern: either a concrete net or a wildcard
-struct PatternBit
-{
-	enum Kind { Concrete, Wildcard } kind;
-	ir::Net net; // meaningful only when kind == Concrete
-
-	PatternBit() : kind(Wildcard) {}
-	PatternBit(ir::Net n) : kind(Concrete), net(n) {}
-	static PatternBit wildcard() { return {}; }
-	bool is_wildcard() const { return kind == Wildcard; }
-	bool is_const() const { return kind == Wildcard || is_net_const(net); }
-	bool operator==(const PatternBit &o) const
-	{
-		if (kind != o.kind)
-			return false;
-		return kind == Wildcard || net == o.net;
-	}
-	bool operator!=(const PatternBit &o) const { return !(*this == o); }
-};
-
-// A match pattern: sequence of PatternBit, used in case compare expressions and `inside` operators
-struct ValuePattern
-{
-	std::vector<PatternBit> bits;
-
-	ValuePattern() {}
-	ValuePattern(ir::Net n) : bits{PatternBit(n)} {}
-	ValuePattern(Trit t) : bits{PatternBit(ir::Net(t))} {}
-
-	// All-concrete pattern from an ir::Value (no wildcards)
-	ValuePattern(ir::Value v)
-	{
-		bits.reserve(v.size());
-		for (uint64_t i = 0; i < v.size(); i++)
-			bits.push_back(PatternBit(v[i]));
-	}
-
-	uint64_t size() const { return bits.size(); }
-	bool empty() const { return bits.empty(); }
-
-	bool is_fully_concrete() const;
-	bool is_fully_def() const;
-	bool is_fully_const() const;
-	ir::Value to_value() const;
 };
 
 // slang_frontend.cc

@@ -35,9 +35,9 @@
 #include "slang/text/SourceSnippet.h"
 #include "slang/util/VersionInfo.h"
 
-#include "driver.h"
 #include "backend_builder.h"
 #include "diag.h"
+#include "driver.h"
 #include "slang_frontend.h"
 #include "version.h"
 
@@ -151,7 +151,8 @@ const std::optional<RTLIL::Const> convert_const_rtlil(
 	} else if (constval.isReal()) {
 		slang::real_t real = constval.convertToReal().real();
 		std::string str = std::to_string(real.v);
-		// see https://github.com/YosysHQ/yosys/blob/b8d84f8235d3f04af7ad669fac111740612fe7ba/frontends/verific/verific.cc#L314
+		// see
+		// https://github.com/YosysHQ/yosys/blob/b8d84f8235d3f04af7ad669fac111740612fe7ba/frontends/verific/verific.cc#L314
 		RTLIL::Const c(str);
 		c.flags |= RTLIL::CONST_FLAG_REAL;
 		return c;
@@ -493,8 +494,6 @@ struct SlangFrontend : Frontend
 
 		auto guard = slang::OS::captureOutput(
 				[&](std::string_view text, bool) { log("%s", std::string(text).c_str()); });
-		// names of RTLIL modules added in this invocation; does not include blackboxes
-		std::vector<RTLIL::IdString> emitted_module_names;
 		slang::driver::Driver driver;
 		driver.addStandardArgs();
 #if YOSYS_HAS_TARGET_REGISTER
@@ -642,7 +641,6 @@ struct SlangFrontend : Frontend
 
 			for (int i = 0; i < (int)hqueue.queue.size(); i++) {
 				NetlistContext &netlist = *hqueue.queue[i];
-				emitted_module_names.push_back(netlist.backend->canvas->name);
 
 				populate_netlist(hqueue, netlist);
 
@@ -670,31 +668,6 @@ struct SlangFrontend : Frontend
 			}
 		} catch (const std::exception &e) {
 			log_error("Exception: %s\n", e.what());
-		}
-
-		if (!settings.no_proc.value_or(false)) {
-			// Hack to get an empty selection in a way compatible with both pre and post Yosys v0.52
-			// Front of the selection stack should be a "full selection" at any time, and we can
-			// amend it.
-			RTLIL::Selection emitted_modules = design->selection_stack.front();
-			emitted_modules.full_selection = false;
-			for (auto name : emitted_module_names)
-				emitted_modules.selected_modules.insert(name);
-
-			design->selection_stack.push_back(emitted_modules);
-
-			log_push();
-			call(design, "proc_clean");
-			call(design, "proc_rmdead");
-			call(design, "proc_prune");
-			call(design, "proc_init");
-			call(design, "proc_rom");
-			call(design, "proc_mux");
-			call(design, "proc_clean");
-			call(design, "opt_expr -keepdc");
-			log_pop();
-
-			design->selection_stack.pop_back();
 		}
 	}
 } SlangFrontend;

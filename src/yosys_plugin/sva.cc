@@ -34,20 +34,14 @@ void process_sva_property(const ast::ConcurrentAssertionStatement &statement,
 	const ast::AssertionExpr *expr = &top_expr;
 	slang::SourceRange source_range = expr->syntax ? expr->syntax->sourceRange() : statement.sourceRange;
 
-	// Extract disable iff condition if present; the extracted switch
-	// needs to live until the end of the function to be picked up
-	// by set_effects_trigger
-	std::optional<SwitchHelper> switch_;
-	auto guard = slang::ScopeGuard([&] {
-		if (switch_.has_value()) {
-			switch_->exit_branch();
-			switch_->finish(netlist);
-		}
-	});
+	// Restrict the assertion's active path while processing a disable iff.
+	ProceduralState saved_state = procedural.state.clone();
+	auto guard = slang::ScopeGuard([&] { procedural.state = std::move(saved_state); });
 	if (ast::DisableIffAssertionExpr::isKind(expr->kind)) {
 		auto &disable = expr->as<ast::DisableIffAssertionExpr>();
-		switch_.emplace(procedural, netlist.ReduceBool(procedural.eval.sva(disable.condition)));
-		switch_->enter_branch({Trit::S0});
+		ir::Net cond = netlist.ReduceBool(procedural.eval.sva(disable.condition));
+		// Discard the disable-true branch; the state keeps the active !cond path.
+		(void)procedural.state.branch(cond);
 		expr = &disable.expr;
 		source_range = expr->syntax ? expr->syntax->sourceRange() : statement.sourceRange;
 	}
@@ -140,22 +134,10 @@ void process_freestanding_sva_property(NetlistContext &netlist,
 
 		ProceduralContext procedure(netlist, timing);
 		process_sva_property(statement, block, procedure, clocking_expr.expr);
-
-		RTLIL::Process *rtlil_proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, statement, rtlil_proc);
-#ifndef SLANG_MUX_LOWERING
-		procedure.copy_case_tree_into(rtlil_proc->root_case);
-#endif
 	} else {
 		// No clocking
 		ProceduralContext procedure(netlist, ProcessTiming::implicit);
 		process_sva_property(statement, block, procedure, spec);
-
-		RTLIL::Process *rtlil_proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, statement, rtlil_proc);
-#ifndef SLANG_MUX_LOWERING
-		procedure.copy_case_tree_into(rtlil_proc->root_case);
-#endif
 	}
 }
 

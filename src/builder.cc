@@ -130,6 +130,61 @@ ir::Net GraphBuilder::LogicNot(ir::Value a)
 	return Unop(ast::UnaryOperator::LogicalNot, a, false, 1).as_net();
 }
 
+ir::Value GraphBuilder::And(ir::Value a, ir::Value b)
+{
+	return FoldedBitwise(ast::BinaryOperator::BinaryAnd, Trit::S1, a, b);
+}
+
+ir::Value GraphBuilder::Or(ir::Value a, ir::Value b)
+{
+	return FoldedBitwise(ast::BinaryOperator::BinaryOr, Trit::S0, a, b);
+}
+
+ir::Value GraphBuilder::FoldedBitwise(
+		ast::BinaryOperator op, Trit identity, const ir::Value &a, const ir::Value &b)
+{
+	assert_invariant(a.size() == b.size());
+	ir::Net neutral(identity), absorbing(!identity);
+
+	// Inputs of the cell, and for each result bit either the position in the
+	// cell output to take it from, or the bit itself if it needs no gate
+	ir::Value cell_a, cell_b;
+	std::vector<std::variant<uint64_t, ir::Net>> bits;
+	bits.reserve(a.size());
+
+	for (uint64_t i = 0; i < a.size(); i++) {
+		ir::Net x = a[i], y = b[i];
+		if (x == absorbing || y == absorbing) {
+			bits.push_back(absorbing);
+		} else if (x == neutral) {
+			bits.push_back(y);
+		} else if (y == neutral || x == y) {
+			bits.push_back(x);
+		} else {
+			uint64_t n = cell_a.size();
+			if (!n || std::as_const(cell_a)[n - 1] != x || std::as_const(cell_b)[n - 1] != y) {
+				cell_a.append(x);
+				cell_b.append(y);
+				n++;
+			}
+			bits.push_back(n - 1);
+		}
+	}
+
+	ir::Value cell_y;
+	if (!cell_a.empty())
+		cell_y = Biop(op, cell_a, cell_b, false, false, cell_a.size());
+
+	ir::Value ret;
+	for (auto &bit : bits) {
+		if (auto position = std::get_if<uint64_t>(&bit))
+			ret.append(std::as_const(cell_y)[*position]);
+		else
+			ret.append(std::get<ir::Net>(bit));
+	}
+	return ret;
+}
+
 ir::Value GraphBuilder::Mux(ir::Value a, ir::Value b, ir::Net s)
 {
 	assert_invariant(a.size() == b.size());
@@ -142,6 +197,12 @@ ir::Value GraphBuilder::Mux(ir::Value a, ir::Value b, ir::Net s)
 	if (s == Trit::S1)
 		return b;
 	return backend->Mux(a, b, s);
+}
+
+ir::Value GraphBuilder::Pmux(ir::Value a, ir::Value b, ir::Value s)
+{
+	assert_invariant(b.size() == a.size() * s.size());
+	return backend->Pmux(a, b, s);
 }
 
 ir::Value GraphBuilder::Bwmux(ir::Value a, ir::Value b, ir::Value s)
@@ -492,7 +553,7 @@ ir::Value GraphBuilder::Unop(ast::UnaryOperator op, ir::Value a, bool a_signed, 
 				return ir::Value(TritVector::undef(y_width));
 			return ir::Value(
 					ext.not_().adc(TritVector::zeros(y_width), Trit::S1).slice(0, y_width));
-		case ast::UnaryOperator::BitwiseNot:  return ir::Value(ext.not_());
+		case ast::UnaryOperator::BitwiseNot: return ir::Value(ext.not_());
 		case ast::UnaryOperator::BitwiseAnd:
 			return ir::Value(TritVector(reduce_and(ac), 1).extended(y_width, false));
 		case ast::UnaryOperator::BitwiseOr:
@@ -675,8 +736,13 @@ void GraphBuilder::add_dffsre(std::string_view name, const ir::Net clk, const ir
 			set_over_clear);
 }
 
-GraphBuilder::~GraphBuilder()
+void GraphBuilder::add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+		const ir::Value &q, bool en_polarity)
 {
+	backend->add_dlatch(name, en, d, q, en_polarity);
 }
+
+GraphBuilder::~GraphBuilder()
+{}
 
 }; // namespace slang_frontend

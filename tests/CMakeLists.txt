@@ -31,6 +31,7 @@ set(ALL_TESTS
     unit/expression_attrs.ys
     unit/latch.ys
     unit/latch_addressing.ys
+    unit/perf_unrolled_writes.ys
     unit/selftests.tcl
     various/assign_mixing.ys
     various/assignment_pattern_lhs.ys
@@ -53,6 +54,8 @@ set(ALL_TESTS
     various/init.ys
     various/intf_array_naming.ys
     various/intf_w_hierarchy.ys
+    various/issue112.ys
+    various/issue127.ys
     various/issue142.ys
     various/issue143.ys
     various/issue208.ys
@@ -62,6 +65,7 @@ set(ALL_TESTS
     various/issue300.ys
     various/issue354.ys
     various/issue372.ys
+    various/issue376.ys
     various/issue395.ys
     various/issue400.ys
     various/issue50.ys
@@ -101,3 +105,5 @@ foreach(test_script ${ALL_TESTS})
             ${YOSYS_BINDIR}/yosys -m $<TARGET_FILE:yosys-slang> ${test_fullpath}
     )
 endforeach()
+
+set_tests_properties(unit/perf_unrolled_writes.ys PROPERTIES TIMEOUT 60)

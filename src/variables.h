@@ -16,30 +16,6 @@
 
 namespace slang_frontend {
 
-struct VariableBit
-{
-	Variable variable;
-	uint64_t offset;
-
-	typedef std::tuple<Variable, uint64_t> Label;
-	Label label() const { return std::make_tuple(variable, offset); }
-
-	bool operator==(const VariableBit &other) const { return label() == other.label(); }
-	bool operator<(const VariableBit &other) const { return label() < other.label(); }
-#if YS_HASHING_VERSION >= 1
-	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const
-	{
-		h.eat(label());
-		return h;
-	}
-#else
-	int hash() const { return hashlib::hash_ops<Label>::hash(label()); }
-#endif
-
-	std::string index_text() const;
-	std::string text() const;
-};
-
 // VariableChunk is to VariableBit
 // what RTLIL::SigChunk is to RTLIL::SigBit
 struct VariableChunk

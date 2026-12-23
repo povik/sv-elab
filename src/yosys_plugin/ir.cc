@@ -17,28 +17,23 @@ namespace ir {
 static RTLIL::State to_rtlil(slang_frontend::Trit t)
 {
 	switch (t) {
-	case slang_frontend::S0:
-		return RTLIL::S0;
-	case slang_frontend::S1:
-		return RTLIL::S1;
-	default:
-		return RTLIL::Sx;
+	case slang_frontend::S0: return RTLIL::S0;
+	case slang_frontend::S1: return RTLIL::S1;
+	default:                 return RTLIL::Sx;
 	}
 }
 
 static slang_frontend::Trit from_rtlil(RTLIL::State s)
 {
 	switch (s) {
-	case RTLIL::S0:
-		return slang_frontend::S0;
-	case RTLIL::S1:
-		return slang_frontend::S1;
-	default:
-		return slang_frontend::Sx;
+	case RTLIL::S0: return slang_frontend::S0;
+	case RTLIL::S1: return slang_frontend::S1;
+	default:        return slang_frontend::Sx;
 	}
 }
 
-Net::Net(slang_frontend::Trit t) : raw_(to_rtlil(t)) {}
+Net::Net(slang_frontend::Trit t) : raw_(to_rtlil(t))
+{}
 
 slang_frontend::Trit Net::as_trit() const
 {

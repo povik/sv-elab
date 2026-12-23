@@ -93,8 +93,8 @@ std::optional<LValue> LValue::analyze(
 				context.procedural->timing.kind != ProcessTiming::Initial) {
 #ifndef SLANG_NO_YOSYS
 			ir::Value address = context(ese.selector());
-			auto variable =
-					Variable::from_symbol(&ese.value().as<ast::ValueExpressionBase>().symbol);
+			auto variable = context.netlist.variables.from_symbol(
+					&ese.value().as<ast::ValueExpressionBase>().symbol);
 			return LValue::memoryWrite(variable, address, ese.type->getBitstreamWidth());
 #else
 			// Unreachable: memory inference is disabled under SLANG_NO_YOSYS

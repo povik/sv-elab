@@ -35,6 +35,7 @@ module r5;
 
 	always_comb begin
 		reg [31:0] acc;
+		acc = 0;
 		for (int i = -10; i < 10; i++)
 			acc += data[s][i+:8];
 	end

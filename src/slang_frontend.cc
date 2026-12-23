@@ -82,10 +82,6 @@
 #include "kernel/utils.h"
 #endif
 
-#ifndef SLANG_MUX_LOWERING
-#include "cases.h"
-#endif
-
 #include "statements.h"
 #include "slang_frontend.h"
 #include "diag.h"
@@ -126,7 +122,6 @@ ValuePattern svint_to_pattern(
 
 void SynthesisSettings::addOptions(slang::CommandLine &cmdLine) {
 	cmdLine.add("--dump-ast", dump_ast, "Dump the AST");
-	cmdLine.add("--no-proc", no_proc, "Disable lowering of processes");
 	cmdLine.add("--keep-hierarchy", keep_hierarchy,
 				"Keep hierarchy (experimental; may crash)");
 	cmdLine.add("--best-effort-hierarchy", best_effort_hierarchy,
@@ -154,6 +149,8 @@ void SynthesisSettings::addOptions(slang::CommandLine &cmdLine) {
 				"Do not interpret any comment directives marking disabled input unless specified with '--translate-off-format'");
 	cmdLine.add("--allow-dual-edge-ff", allow_dual_edge_ff,
 				"Allow synthesis of dual-edge flip-flops (@(edge))");
+	cmdLine.add("--allow-always_comb-latches", allow_always_comb_latches,
+				"Allow synthesis of latches inferred from always_comb procedures (downgrade the error to a warning)");
 	cmdLine.add("--no-synthesis-define", no_synthesis_define,
 				"Don't add implicit -D SYNTHESIS");
 	cmdLine.add("--formal", formal,
@@ -171,11 +168,14 @@ void SynthesisSettings::addOptions(slang::CommandLine &cmdLine) {
 			" When set to 'error', an error is emitted if a UDP is encountered. By default, the frontend emits an error.");
 
 	// Deprecated section
+	cmdLine.add("--no-proc", no_proc,
+				"Deprecated option which has no effect. The old help description was "
+				"\"Disable lowering of processes\"");
 	cmdLine.add("--compat-mode", compat_mode,
-				"Deprecated option which is effectively always on. The old help message was "
+				"Deprecated option which is effectively always on. The old help description was "
 				"\"Be relaxed about the synthesis semantics of some language constructs\"");
 	cmdLine.add("--extern-modules", extern_modules,
-				"Deprecated option which is effectively always on. The old help message was "
+				"Deprecated option which is effectively always on. The old help description was "
 				"\"Import as an instantiable blackbox any module which was previously "
 				"loaded into the current design with a Yosys command; this allows composing "
 				"hierarchy of SystemVerilog and non-SystemVerilog modules\"");
@@ -298,82 +298,10 @@ const std::optional<TritVector> NetlistContext::convert_const(const slang::Const
 
 };
 
-#ifndef SLANG_MUX_LOWERING
-#include "cases.h"
-#endif
 #include "memory.h"
 
 namespace slang_frontend {
 
-#ifndef SLANG_MUX_LOWERING
-[[maybe_unused]] static hashlib::pool<VariableBit> detect_possibly_unassigned_subset(hashlib::pool<VariableBit> &signals, Case *rule, int level=0)
-{
-	using Yosys::log_signal;
-
-	hashlib::pool<VariableBit> remaining = signals;
-	bool debug = false;
-
-	for (auto &action : rule->actions) {
-		if (debug) {
-			log_debug("%saction %s<=%s (mask %s)\n", std::string(level, ' ').c_str(),
-					  "FIXME" /* log_signal(action.lvalue) */, log_signal(action.unmasked_rvalue), log_signal(action.mask));
-		}
-
-		if (action.mask.is_fully_ones())
-		for (auto bit : action.lvalue)
-			remaining.erase(bit);
-	}
-
-	for (auto switch_ : rule->switches) {
-		if (debug) {
-			log_debug("%sswitch %s\n", std::string(level, ' ').c_str(), log_signal(switch_->signal));
-		}
-
-		if (remaining.empty())
-			break;
-
-		hashlib::pool<VariableBit> new_remaining;
-		Yosys::BitPatternPool pool(switch_->signal);
-		for (auto case_ : switch_->cases) {
-			if (!switch_->signal.empty() && pool.empty())
-				break;
-
-			if (debug) {
-				std::string message = std::string(level, ' ') + "%s case ";
-				for (auto &compare : case_->compare)
-					message += log_signal(lower_pattern(compare)) + " ";
-				log_debug("%s\n", message.c_str());
-			}
-
-			bool selectable = false;
-			if (case_->compare.empty()) {
-				// we have reached a default, by now we know this case is full
-				selectable = pool.take_all() || switch_->signal.empty();
-			} else {
-				for (auto &compare : case_->compare) {
-					if (!compare.is_fully_const()) {
-						if (!pool.empty())
-							selectable = true;
-					} else {
-						if (pool.take(lower_pattern(compare)))
-							selectable = true;
-					}
-				}
-			}
-
-			if (selectable) {
-				for (auto bit : detect_possibly_unassigned_subset(remaining, case_, level + 2))
-					new_remaining.insert(bit);
-			}
-		}
-
-		if (switch_->full_case || pool.empty())
-			remaining.swap(new_remaining);
-	}
-
-	return remaining;
-}
-#endif // SLANG_MUX_LOWERING
 
 // extract trigger for side-effect cells like $print, $check
 #ifndef SLANG_NO_YOSYS
@@ -523,37 +451,25 @@ const ast::InstanceBodySymbol &get_instance_body(SynthesisSettings &settings, co
 		return instance.body;
 }
 
-using VariableState = ProceduralContext::VariableState;
-
-void VariableState::set(VariableBits lhs, ir::Value value)
+void ProceduralState::set(VariableBits lhs, ir::Value value)
 {
 	assert_invariant(lhs.bitwidth() == (uint64_t)value.size());
 
-	for (uint64_t i = 0; i < lhs.bitwidth(); i++) {
-		VariableBit bit = lhs[i];
-
-		if (visible_assignments.count(bit) && visible_assignments.at(bit) == value[i])
-			continue;
-
-		if (!pending.revert.count(bit) && !pending.revert_erase.count(bit)) {
-			if (visible_assignments.count(bit))
-				pending.revert[bit] = visible_assignments.at(bit);
-			else
-				pending.revert_erase.insert(bit);
-		}
-
-		visible_assignments[bit] = value[i];
-	}
+	for (uint64_t i = 0; i < lhs.bitwidth(); i++)
+		visible_assignments.set(lhs[i], value[i]);
 }
 
-ir::Value VariableState::evaluate(NetlistContext &netlist, VariableBits vbits)
+ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableBits vbits)
 {
+	if (known_unreachable())
+		return ir::Net(Trit::Sx).repeat(vbits.bitwidth());
+
 	ir::Value ret;
 	for (auto vbit : vbits) {
 		if (vbit.variable.kind == Variable::Dummy) {
 			ret.append(Trit::Sx);
-		} else if (visible_assignments.count(vbit)) {
-			ret.append(visible_assignments.at(vbit));
+		} else if (const ir::Net *found = visible_assignments.find(vbit)) {
+			ret.append(*found);
 		} else {
 			assert_invariant(vbit.variable.kind == Variable::Static);
 			ret.append(netlist.wire(*vbit.variable.get_symbol())[(int)vbit.offset]);
@@ -562,47 +478,23 @@ ir::Value VariableState::evaluate(NetlistContext &netlist, VariableBits vbits)
 	return ret;
 }
 
-ir::Value VariableState::evaluate(NetlistContext &netlist, VariableChunk vchunk)
+ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableChunk vchunk)
 {
+	if (known_unreachable())
+		return ir::Net(Trit::Sx).repeat(vchunk.bitwidth());
+
 	ir::Value ret;
 	for (uint64_t i = 0; i < vchunk.bitwidth(); i++) {
-		if (visible_assignments.count(vchunk[i])) {
-			ret.append(visible_assignments.at(vchunk[i]));
+		if (vchunk.variable.kind == Variable::Dummy) {
+			ret.append(Trit::Sx);
+		} else if (const ir::Net *found = visible_assignments.find(vchunk[i])) {
+			ret.append(*found);
 		} else {
 			assert_invariant(vchunk.variable.kind == Variable::Static);
 			ret.append(netlist.wire(*vchunk.variable.get_symbol())[(int)(vchunk.base + i)]);
 		}
 	}
 	return ret;
-}
-
-void VariableState::save(Snapshot &snap)
-{
-	std::swap(pending, snap);
-}
-
-std::pair<VariableBits, ir::Value> VariableState::restore(Snapshot &snap)
-{
-	VariableBits lreverted;
-	ir::Value rreverted;
-
-	for (auto pair : pending.revert)
-		lreverted.append(pair.first);
-	for (auto bit : pending.revert_erase)
-		lreverted.append(bit);
-	lreverted.sort();
-
-	rreverted.reserve(lreverted.bitwidth());
-	for (auto bit : lreverted)
-		rreverted.append(visible_assignments.at(bit));
-
-	for (auto pair : pending.revert)
-		visible_assignments[pair.first] = pair.second;
-	for (auto bit : pending.revert_erase)
-		visible_assignments.erase(bit);
-
-	std::swap(snap, pending);
-	return {lreverted, rreverted};
 }
 
 int EvalContext::find_nest_level(const ast::Scope *scope)
@@ -620,9 +512,9 @@ Variable EvalContext::variable(const ast::ValueSymbol &symbol)
 {
 	if (ast::VariableSymbol::isKind(symbol.kind) &&
 			symbol.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Automatic) {
-		return Variable::from_symbol(&symbol, find_nest_level(symbol.getParentScope()));
+		return netlist.variables.from_symbol(&symbol, find_nest_level(symbol.getParentScope()));
 	} else {
-		return Variable::from_symbol(&symbol);
+		return netlist.variables.from_symbol(&symbol);
 	}
 }
 
@@ -645,14 +537,14 @@ VariableBits EvalContext::lhs(const ast::Expression &expr, bool silent)
 	if (!analyzed_lvalue) {
 		// Return dummy, diagnostic has been issued in analyze
 		// if `silent` is not true
-		return Variable::dummy(expr.type->getBitstreamWidth());
+		return netlist.variables.dummy(expr.type->getBitstreamWidth());
 	}
 
 	if (!analyzed_lvalue->is_static()) {
 		if (!silent) {
 			netlist.add_diag(diag::UnsupportedLhs, expr.sourceRange);
 		}
-		return Variable::dummy(expr.type->getBitstreamWidth());
+		return netlist.variables.dummy(expr.type->getBitstreamWidth());
 	}
 
 	VariableBits ret = analyzed_lvalue->evaluate_vbits();
@@ -668,7 +560,7 @@ void NetlistContext::register_driven(const VariableBits &vbits)
 
 void NetlistContext::register_driven(const ast::Symbol &symbol)
 {
-	register_driven(Variable::from_symbol(&symbol.as<ast::ValueSymbol>()));
+	register_driven(variables.from_symbol(&symbol.as<ast::ValueSymbol>()));
 }
 
 void NetlistContext::add_continuous_driver(VariableBits lhs, ir::Value rhs)
@@ -681,14 +573,26 @@ void NetlistContext::add_continuous_driver(VariableBits lhs, ir::Value rhs)
 			for (uint64_t i = 0; i < size; i++) {
 				special_net_drivers[chunk[i]].append(rhs[(int)(base + i)]);
 			}
+		} else if (chunk.variable.kind == Variable::Static &&
+				chunk.variable.get_symbol() &&
+				is_deferred_symbol(*chunk.variable.get_symbol()) &&
+				!wire_cache.count(chunk.variable.get_symbol())) {
+			register_driven(VariableBits(chunk));
+			ir::Value span_rhs = rhs.extract((int)base, (int)size);
+			emit_or_defer_driver(chunk, nullptr,
+					[this, span_rhs = std::move(span_rhs)](ir::Value target) mutable {
+						connect(target, std::move(span_rhs));
+					});
 		} else {
 			cl.append(chunk);
 			cr.append(rhs.extract((int)base, (int)size));
 		}
 	}
 
-	register_driven(cl);
-	connect(convert_static(cl), cr);
+	if (!cl.empty()) {
+		register_driven(cl);
+		connect(convert_static(cl), cr);
+	}
 }
 
 ir::Value EvalContext::connection_lhs(ast::AssignmentExpression const &assign)
@@ -1713,12 +1617,6 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 					StatementExecutor visitor(context);
 					visitor.eval.ignore_ast_constants = ignore_ast_constants;
 					ret = visitor.handle_call(call);
-
-#ifndef SLANG_MUX_LOWERING
-					RTLIL::Process *proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-					transfer_attrs(netlist, call, proc);
-					context.copy_case_tree_into(proc->root_case);
-#endif
 				}
 			}
 		}
@@ -1823,89 +1721,122 @@ public:
 		  queue(queue), netlist(netlist), settings(netlist.settings),
 		  mem_detect(netlist, settings, std::bind(&NetlistContext::should_dissolve, &netlist, std::placeholders::_1, nullptr), netlist.eval) {}
 
-	void handle_comb_like_process([[maybe_unused]] const ast::ProceduralBlockSymbol &symbol, const ast::Statement &body)
+	void emit_or_defer_diagnostic(const VariableChunk &chunk, slang::Diagnostic diag)
 	{
-#ifndef SLANG_MUX_LOWERING
-		RTLIL::Process *proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, body, proc);
-#endif
+		NetlistContext *driver_netlist = &netlist;
+		netlist.emit_or_defer_driver(chunk, nullptr,
+				[driver_netlist, diag = std::move(diag)](ir::Value) mutable {
+					driver_netlist->add_diag(std::move(diag));
+				});
+	}
 
+	void handle_comb_like_process(const ast::ProceduralBlockSymbol &symbol, const ast::Statement &body)
+	{
 		ProceduralContext procedure(netlist, ProcessTiming::implicit);
+		procedure.comb_like_process = true;
 		body.visit(StatementExecutor(procedure));
+		procedure.finalize_placeholders();
 
 		VariableBits all_driven = procedure.all_driven();
-
-#ifdef SLANG_MUX_LOWERING
-		// With mux lowering we emit feedback muxes for latches for now
-		VariableBits cl;
-		ir::Value cr;
-		for (auto driven_bit : all_driven) {
-			cl.append(driven_bit);
-			cr.append(procedure.vstate.visible_assignments.at(driven_bit));
-		}
-		netlist.add_continuous_driver(cl, cr);
-#else
-		hashlib::pool<VariableBit> dangling;
-		if (symbol.procedureKind != ast::ProceduralBlockKind::AlwaysComb) {
-			hashlib::pool<VariableBit> driven_pool = {all_driven.begin(), all_driven.end()};
-			dangling =
-				detect_possibly_unassigned_subset(driven_pool, procedure.root_case.get());
-		}
-
-		// left-hand side and right-hand side of the connections to be made
-		ir::Value cr;
-		VariableBits cl, latch_driven;
+		VariableBits direct_bits;
+		VariableBits latched_bits;
+		ir::Value direct_rvalue;
+		bool always_comb =
+				symbol.procedureKind == ast::ProceduralBlockKind::AlwaysComb;
+		const ast::Symbol *attr_source = &symbol;
 
 		for (auto driven_bit : all_driven) {
-			if (!dangling.count(driven_bit)) {
-				// No latch inferred
-				cl.append(driven_bit);
-				cr.append(procedure.vstate.visible_assignments.at(driven_bit));
-			} else {
-				latch_driven.append(driven_bit);
+			// `procedure.state.visible_assignments` has the variable's
+			// final value as produced by a mux network generated from
+			// the procedure's control flow graph.
+			//
+			// To represent the variable's background value, i.e. the
+			// value it held before any assignments, we have allocated
+			// a placeholder (see `procedure.placeholders`) and used such
+			// placeholder in the mux network.
+			//
+			// `procedure.old_observable` tells us whether the placeholder
+			// ended up being an observability don't care. If so, we can
+			// tie off the placeholder to X (as is done in `finalize_placeholders`)
+			// and use the mux network as a driver for the variable's global
+			// value (either directly or through a latch if one is inferred).
+			//
+			// If instead the placeholder was observable (this happens e.g.
+			// when procedure conditionally assigned to the variable and
+			// then read from it), the placeholder needs to be connected
+			// to the variable's global value (`netlist.convert_static`)
+			// and this means we can't use the same mux network to drive
+			// the global value without introducing a loop. Instead,
+			// we drive using a secondary mux network (`secondary_assignments`).
+			// This network has no side fanouts, so unless selected for
+			// driving it gets cleaned up fully post elaboration.
+			//
+			// Any variable reads from inside the procedure are resolved
+			// through the primary network. It may have side fanouts
+			// keeping it live through synthesis even when not chosen to
+			// drive the final value.
+			const auto &driven_map = procedure.old_observable.count(driven_bit)
+											 ? procedure.state.secondary_assignments
+											 : procedure.state.visible_assignments;
+			const ir::Net *found = driven_map.find(driven_bit);
+			assert_invariant(found);
+			ir::Value driven_value(*found);
+			if (procedure.def_assigned(driven_bit)) {
+				direct_bits.append(driven_bit);
+				direct_rvalue.append(driven_value);
+				continue;
 			}
+
+			// Some path reaches the end without an assignment: capture the
+			// assigned value on paths where an assignment happened, and hold
+			// the old value otherwise.
+			netlist.driven_variables.insert(driven_bit);
+			netlist.register_driven_variables.insert(driven_bit);
+			latched_bits.append(driven_bit);
 		}
 
-		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysLatch && !cl.empty()) {
-			for (auto chunk : cl.chunks()) {
-				auto &diag = netlist.add_diag(diag::LatchNotInferred, symbol.location);
+		NetlistContext *driver_netlist = &netlist;
+		for (auto chunk : latched_bits.chunks()) {
+			ir::Value values, enables;
+			for (uint64_t i = 0; i < chunk.length; i++) {
+				VariableBit bit = chunk[i];
+				const auto &driven_map = procedure.old_observable.count(bit)
+						? procedure.state.secondary_assignments
+						: procedure.state.visible_assignments;
+				const ir::Net *found = driven_map.find(bit);
+				assert_invariant(found);
+				values.append(*found);
+				enables.append(procedure.assign_enable(bit));
+			}
+			netlist.emit_or_defer_driver(chunk, attr_source,
+					[driver_netlist, values = std::move(values),
+							enables = std::move(enables)](ir::Value target) mutable {
+						for (uint64_t i = 0; i < values.width(); i++) {
+							driver_netlist->add_dlatch(
+									driver_netlist->backend->new_id("dlatch"),
+									enables.extract(i, 1).as_net(),
+									values.extract(i, 1),
+									target.extract(i, 1), true);
+						}
+					});
+			if (always_comb) {
+				slang::Diagnostic diag(diag::LatchInferredAlwaysComb, symbol.location);
 				diag << chunk.text();
+				emit_or_defer_diagnostic(chunk, std::move(diag));
 			}
 		}
 
-		if (!latch_driven.empty()) {
-			// map from a driven signal to the corresponding enable/staging signal
-			// TODO: SigSig needlessly costly here
-			hashlib::dict<VariableBit, RTLIL::SigSig> signaling;
-			RTLIL::SigSpec enables, all_staging;
-
-			latch_driven.sort_and_unify();
-			for (auto chunk : latch_driven.chunks()) {
-				RTLIL::SigSpec en = netlist.add_placeholder_signal(chunk.bitwidth());
-				RTLIL::SigSpec staging = netlist.add_placeholder_signal(chunk.bitwidth());
-
-				for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
-					RTLIL::Cell *cell = netlist.backend->canvas->addDlatch(netlist.backend->new_id(), en[i],
-											staging[i], netlist.convert_static(chunk[i]), true);
-					netlist.driven_variables.insert(chunk[i]);
-					netlist.register_driven_variables.insert(chunk[i]);
-					transfer_attrs(netlist, symbol, cell);
-					signaling[chunk[i]] = {en[i], staging[i]};
-				}
-				enables.append(en);
-				all_staging.append(staging);
+		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysLatch &&
+				!direct_bits.empty()) {
+			for (auto chunk : direct_bits.chunks()) {
+				slang::Diagnostic diag(diag::LatchNotInferred, symbol.location);
+				diag << chunk.text();
+				emit_or_defer_diagnostic(chunk, std::move(diag));
 			}
-
-			procedure.root_case->aux_actions.push_back(
-						{enables, RTLIL::SigSpec(RTLIL::S0, enables.size())});
-			procedure.root_case->aux_actions.push_back(
-						{all_staging, RTLIL::SigSpec(RTLIL::Sx, all_staging.size())});
-			procedure.root_case->insert_latch_signaling(netlist, signaling);
 		}
 
-		procedure.copy_case_tree_into(proc->root_case);
-		netlist.add_continuous_driver(cl, cr);
-#endif
+		if (!direct_bits.empty())
+			netlist.add_continuous_driver(direct_bits, direct_rvalue);
 	}
 
 	void handle_ff_process(const ast::ProceduralBlockSymbol &symbol,
@@ -1917,11 +1848,6 @@ public:
 	{
 		assert_invariant(symbol.getBody().kind == ast::StatementKind::Timed);
 		const auto &timed = symbol.getBody().as<ast::TimedStatement>();
-
-#ifndef SLANG_MUX_LOWERING
-		RTLIL::Process *proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-		transfer_attrs(netlist, timed.stmt, proc);
-#endif
 
 		ProcessTiming prologue_timing(ProcessTiming::EdgeTriggered);
 		{
@@ -1939,14 +1865,10 @@ public:
 			for (auto stmt : prologue_statements)
 				stmt->visit(visitor);
 		}
-#ifndef SLANG_MUX_LOWERING
-		prologue.copy_case_tree_into(proc->root_case);
-#endif
-
 		struct Aload {
 			ir::Net trigger;
 			bool trigger_polarity;
-			VariableState values;
+			ProceduralState values;
 			const ast::Statement *ast_node;
 		};
 		std::vector<Aload> aloads;
@@ -1971,14 +1893,10 @@ public:
 
 			branch.inherit_state(prologue);
 			async_branch.body.visit(StatementExecutor(branch));
-#ifndef SLANG_MUX_LOWERING
-			branch.copy_case_tree_into(proc->root_case);
-#endif
-
 			driven.append(branch.all_driven());
 
 			aloads.push_back({
-				sig.as_net(), async_branch.polarity, branch.vstate, &async_branch.body
+				sig.as_net(), async_branch.polarity, std::move(branch.state), &async_branch.body
 			});
 			// TODO: check for non-constant load values and warn about sim/synth mismatch
 		}
@@ -2004,20 +1922,14 @@ public:
 			EnterAutomaticScopeGuard guard(sync_branch.eval, prologue_block);
 			sync_branch.inherit_state(prologue);
 			sync_body.visit(StatementExecutor(sync_branch));
-#ifndef SLANG_MUX_LOWERING
-			sync_branch.copy_case_tree_into(proc->root_case);
-#endif
-
 			driven.append(sync_branch.all_driven());
 			driven.sort_and_unify();
 
+			const ast::Symbol *attr_source = &symbol;
+			NetlistContext *driver_netlist = &netlist;
 			for (VariableChunk driven_chunk : driven.chunks()) {
 				const ast::Type *type = &driven_chunk.variable.get_symbol()->getType();
-				ir::Value assigned = sync_branch.vstate.evaluate(netlist, driven_chunk);
-
-				AttributeGuard guard(netlist);
-				transfer_attrs(netlist, symbol, guard);
-
+				ir::Value assigned = sync_branch.state.evaluate(netlist, driven_chunk);
 				if (aloads.empty()) {
 					for (auto [named_chunk, name] : generate_subfield_names(driven_chunk, type)) {
 						assert_invariant(named_chunk.variable.get_symbol() != nullptr);
@@ -2028,21 +1940,22 @@ public:
 							if (clock.iffCondition)
 								netlist.add_diag(diag::IffUnsupported, clock.iffCondition->sourceRange);
 
-							netlist.add_dual_edge_aldff(base_name,
-														timing.triggers[0].signal,
-														Trit::S0,
-														assigned.extract(named_chunk.base - driven_chunk.base, named_chunk.bitwidth()),
-														netlist.convert_static(named_chunk),
-														ir::Net(Trit::Sx).repeat(named_chunk.bitwidth()),
-														true);
+							ir::Net clk = timing.triggers[0].signal;
+							ir::Value d = assigned.extract(named_chunk.base - driven_chunk.base, named_chunk.bitwidth());
+							ir::Value ad = ir::Net(Trit::Sx).repeat(named_chunk.bitwidth());
+							netlist.emit_or_defer_driver(named_chunk, attr_source,
+									[driver_netlist, base_name, clk, d = std::move(d), ad](ir::Value q) mutable {
+										driver_netlist->add_dual_edge_aldff(base_name, clk, Trit::S0, d, q, ad, true);
+									});
 						} else {
-							netlist.add_dffe(base_name,
-											timing.triggers[0].signal,
-											event_guard,
-											assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth()),
-											netlist.convert_static(named_chunk),
-											timing.triggers[0].edge_polarity,
-											true);
+							ir::Net clk = timing.triggers[0].signal;
+							ir::Net en = event_guard;
+							ir::Value d = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
+							bool clk_polarity = timing.triggers[0].edge_polarity;
+							netlist.emit_or_defer_driver(named_chunk, attr_source,
+									[driver_netlist, base_name, clk, en, d = std::move(d), clk_polarity](ir::Value q) mutable {
+										driver_netlist->add_dffe(base_name, clk, en, d, q, clk_polarity, true);
+									});
 						}
 					}
 				} else if (aloads.size() == 1) {
@@ -2052,7 +1965,7 @@ public:
 					for (uint64_t i = 0; i < driven_chunk.bitwidth(); i++) {
 						// Is this variable bit assigned to from the async branch?
 						// Depending on this we either use $aldff or $dffe to drive it
-						if (aloads[0].values.visible_assignments.count(driven_chunk[i]))
+						if (aloads[0].values.visible_assignments.contains(driven_chunk[i]))
 							aldff_q.append(driven_chunk[i]);
 						else
 							dffe_q.append(driven_chunk[i]);
@@ -2069,35 +1982,43 @@ public:
 								if (clock.iffCondition)
 									netlist.add_diag(diag::IffUnsupported, clock.iffCondition->sourceRange);
 
-								netlist.add_dual_edge_aldff(base_name,
-															timing.triggers[0].signal,
-															aloads[0].trigger,
-															assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth()),
-															netlist.convert_static(named_chunk),
-															aloads[0].values.evaluate(netlist, named_chunk),
-															aloads[0].trigger_polarity);
+								ir::Net clk = timing.triggers[0].signal;
+								ir::Net aload = aloads[0].trigger;
+								ir::Value d = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
+								ir::Value ad = aloads[0].values.evaluate(netlist, named_chunk);
+								bool aload_polarity = aloads[0].trigger_polarity;
+								netlist.emit_or_defer_driver(named_chunk, attr_source,
+										[driver_netlist, base_name, clk, aload, d = std::move(d), ad = std::move(ad),
+												aload_polarity](ir::Value q) mutable {
+											driver_netlist->add_dual_edge_aldff(base_name, clk, aload, d, q, ad, aload_polarity);
+										});
 							} else {
+								ir::Net clk = timing.triggers[0].signal;
+								ir::Net en = event_guard;
+								ir::Net aload = aloads[0].trigger;
 								ir::Value next_value = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
-
-								netlist.add_aldffe(base_name,
-												  timing.triggers[0].signal,
-												  event_guard,
-												  aloads[0].trigger,
-												  next_value,
-												  netlist.convert_static(named_chunk),
-												  aloads[0].values.evaluate(netlist, named_chunk),
-												  timing.triggers[0].edge_polarity,
-												  /* en_polarity */ true,
-												  aloads[0].trigger_polarity);
+								ir::Value ad = aloads[0].values.evaluate(netlist, named_chunk);
+								bool clk_polarity = timing.triggers[0].edge_polarity;
+								bool aload_polarity = aloads[0].trigger_polarity;
+								netlist.emit_or_defer_driver(named_chunk, attr_source,
+										[driver_netlist, base_name, clk, en, aload, next_value = std::move(next_value),
+												ad = std::move(ad), clk_polarity, aload_polarity](ir::Value q) mutable {
+											driver_netlist->add_aldffe(base_name, clk, en, aload, next_value, q, ad,
+													clk_polarity, /* en_polarity */ true, aload_polarity);
+										});
 							}
 						}
 					}
 
 					if (!dffe_q.empty()) {
 						for (auto driven_chunk2 : dffe_q.chunks()) {
-							auto &diag = netlist.add_diag(diag::MissingAload, aloads[0].ast_node->sourceRange);
-							diag << netlist.id(*driven_chunk2.variable.get_symbol()) + driven_chunk2.slice_text();
+							slang::Diagnostic diag(diag::MissingAload,
+									aloads[0].ast_node->sourceRange.start());
+							diag << aloads[0].ast_node->sourceRange;
+							diag << netlist.id(*driven_chunk2.variable.get_symbol()) +
+									driven_chunk2.slice_text();
 							diag.addNote(diag::NoteDuplicateEdgeSense, timed.timing.sourceRange);
+							emit_or_defer_diagnostic(driven_chunk2, std::move(diag));
 						}
 
 						for (auto driven_chunk2 : dffe_q.chunks())
@@ -2107,13 +2028,16 @@ public:
 							std::string base_name = "$driver$"s + netlist.unescaped_id(*symbol) + name;
 
 							bool has_event_guard = !(is_net_def(event_guard) && event_guard == Trit::S1);
-							netlist.add_dffe(base_name,
-											 timing.triggers[0].signal,
-											 has_event_guard ? timing.background_enable : aloads[0].trigger,
-											 assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth()),
-											 netlist.convert_static(named_chunk),
-											 timing.triggers[0].edge_polarity,
-											 has_event_guard ? true : !aloads[0].trigger_polarity);
+							ir::Net clk = timing.triggers[0].signal;
+							ir::Net en = has_event_guard ? timing.background_enable : aloads[0].trigger;
+							ir::Value d = assigned.extract((int)(named_chunk.base - driven_chunk.base), (int)named_chunk.bitwidth());
+							bool clk_polarity = timing.triggers[0].edge_polarity;
+							bool en_polarity = has_event_guard ? true : !aloads[0].trigger_polarity;
+							netlist.emit_or_defer_driver(named_chunk, attr_source,
+									[driver_netlist, base_name, clk, en, d = std::move(d), clk_polarity,
+											en_polarity](ir::Value q) mutable {
+										driver_netlist->add_dffe(base_name, clk, en, d, q, clk_polarity, en_polarity);
+									});
 						}
 					}
 				} else if (aloads.size() == 2) {
@@ -2156,16 +2080,15 @@ public:
 						};
 
 						auto resolve_effect = [&](Aload &aload) -> AloadBranchEffect {
-							auto &final_assignment = aload.values.visible_assignments;
-							auto found = final_assignment.find(vbit);
+							const ir::Net *found = aload.values.visible_assignments.find(vbit);
 
-							if (found == final_assignment.end()) {
+							if (!found) {
 								return None;
-							} else if (found->second == Trit::S1) {
+							} else if (*found == Trit::S1) {
 								return One;
-							} else if (found->second == Trit::S0) {
+							} else if (*found == Trit::S0) {
 								return Zero;
-							} else if (found->second == Trit::Sx) {
+							} else if (*found == Trit::Sx) {
 								return Undef;
 							}
 
@@ -2182,7 +2105,7 @@ public:
 						} else {
 							std::string vbit_name = vbit.text();
 
-							auto &diag = netlist.add_diag(diag::FailedSetResetInference, symbol.location);
+							slang::Diagnostic diag(diag::FailedSetResetInference, symbol.location);
 							diag << vbit_name;
 							if (branch1 == None) {
 								auto &note = diag.addNote(diag::NoteMissingAsynchronousAssign, aloads[0].ast_node->sourceRange);
@@ -2201,6 +2124,8 @@ public:
 							}
 
 							diag.addNote(diag::NoteSynchronousBranchAssign, sync_body.sourceRange) << vbit_name;
+							VariableChunk vbit_chunk{vbit.variable, vbit.offset, 1};
+							emit_or_defer_diagnostic(vbit_chunk, std::move(diag));
 
 							// Bits for which inference fails are ignored
 							sr_pair.push_back({});
@@ -2221,18 +2146,24 @@ public:
 								assert_invariant(named_chunk.variable.get_symbol() != nullptr);
 								auto symbol = named_chunk.variable.get_symbol();
 								std::string base_name = "$driver$"s + netlist.unescaped_id(*symbol) + name;
-								netlist.add_dffsre(base_name,
-											   timing.triggers[0].signal,
-											   event_guard,
-											   sr.set_aload->trigger,
-											   sr.reset_aload->trigger,
-											   assigned.extract(named_chunk.base - driven_chunk.base,
-													   named_chunk.bitwidth()),
-											   netlist.convert_static(named_chunk),
-											   timing.triggers[0].edge_polarity,
-											   sr.set_aload->trigger_polarity,
-											   sr.reset_aload->trigger_polarity,
-											   sr.set_over_reset);
+								ir::Net clk = timing.triggers[0].signal;
+								ir::Net en = event_guard;
+								ir::Net set = sr.set_aload->trigger;
+								ir::Net clear = sr.reset_aload->trigger;
+								ir::Value d = assigned.extract(named_chunk.base - driven_chunk.base,
+										named_chunk.bitwidth());
+								bool clk_polarity = timing.triggers[0].edge_polarity;
+								bool set_polarity = sr.set_aload->trigger_polarity;
+								bool clear_polarity = sr.reset_aload->trigger_polarity;
+								bool set_over_reset = sr.set_over_reset;
+								netlist.emit_or_defer_driver(named_chunk, attr_source,
+										[driver_netlist, base_name, clk, en, set, clear, d = std::move(d),
+												clk_polarity, set_polarity, clear_polarity,
+												set_over_reset](ir::Value q) mutable {
+											driver_netlist->add_dffsre(base_name, clk, en, set, clear, d, q,
+													clk_polarity, set_polarity, clear_polarity,
+													set_over_reset);
+										});
 							}
 						}
 
@@ -2283,13 +2214,6 @@ public:
 				} else {
 					ProceduralContext procedure(netlist, ProcessTiming::implicit);
 					symbol.getBody().visit(StatementExecutor(procedure));
-#ifndef SLANG_NO_YOSYS
-					RTLIL::Process *rtlil_proc = netlist.backend->canvas->addProcess(netlist.backend->new_id());
-					transfer_attrs(netlist, symbol, rtlil_proc);
-# ifndef SLANG_MUX_LOWERING
-					procedure.copy_case_tree_into(rtlil_proc->root_case);
-# endif
-#endif
 				}
 			}
 		} else {
@@ -2300,7 +2224,7 @@ public:
 	void handle(const ast::NetSymbol &symbol)
 	{
 		if (symbol.getInitializer())
-			netlist.add_continuous_driver(Variable::from_symbol(&symbol),
+			netlist.add_continuous_driver(netlist.variables.from_symbol(&symbol),
 				netlist.eval(*symbol.getInitializer()));
 	}
 
@@ -2388,7 +2312,7 @@ public:
 			internal_signal = netlist.eval.lhs(*expr);
 		} else {
 			ast_invariant(port, ast::ValueSymbol::isKind(port.internalSymbol->kind));
-			internal_signal = Variable::from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
+			internal_signal = netlist.variables.from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
 		}
 		ast_invariant(port, internal_signal.bitwidth() == (uint64_t)connection.size());
 		ast_invariant(port, port.direction == ast::ArgumentDirection::In);
@@ -2405,7 +2329,7 @@ public:
 			internal_signal = netlist.eval.lhs(*expr);
 		} else {
 			ast_invariant(port, ast::ValueSymbol::isKind(port.internalSymbol->kind));
-			internal_signal = Variable::from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
+			internal_signal = netlist.variables.from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
 		}
 		assert_invariant(internal_signal.bitwidth() == connection.bitwidth());
 
@@ -2432,7 +2356,7 @@ public:
 			internal_signal = netlist.eval.lhs(*expr);
 		} else {
 			ast_invariant(port, ast::ValueSymbol::isKind(port.internalSymbol->kind));
-			internal_signal = Variable::from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
+			internal_signal = netlist.variables.from_symbol(&port.internalSymbol->as<ast::ValueSymbol>());
 		}
 		ast_invariant(port, internal_signal.bitwidth() == (uint64_t)connection.size());
 		ast_invariant(port, port.direction == ast::ArgumentDirection::Out);
@@ -2855,7 +2779,7 @@ public:
 					&& sym.kind != ast::SymbolKind::FormalArgument)
 				return;
 
-			if (sym.kind == ast::SymbolKind::Variable
+			if (ast::VariableSymbol::isKind(sym.kind)
 					&& sym.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Automatic)
 				return;
 
@@ -2882,6 +2806,14 @@ public:
 			std::string kind{ast::toString(sym.kind)};
 			log_debug("Adding %s (%s)\n", netlist.id(sym).c_str(), kind.c_str());
 
+			if (netlist.is_deferred_symbol(sym)) {
+				// Preserve declaration-order variable numbering without
+				// materializing a signal.
+				if (ast::VariableSymbol::isKind(sym.kind) &&
+						sym.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Static)
+					netlist.variables.from_symbol(&sym);
+				return;
+			}
 			if (netlist.is_inferred_memory(sym)) {
 				AttributeGuard guard(netlist);
 #ifndef SLANG_NO_YOSYS
@@ -2992,14 +2924,14 @@ public:
 				assert_invariant(w);
 				switch (port.direction) {
 				case ast::ArgumentDirection::In:
-					netlist.register_driven(Variable::from_symbol(&port));
+					netlist.register_driven(netlist.variables.from_symbol(&port));
 					w->port_input = true;
 					break;
 				case ast::ArgumentDirection::Out:
 					w->port_output = true;
 					break;
 				case ast::ArgumentDirection::InOut:
-					netlist.register_driven(Variable::from_symbol(&port));
+					netlist.register_driven(netlist.variables.from_symbol(&port));
 					w->port_input = true;
 					w->port_output = true;
 					break;
@@ -3644,6 +3576,11 @@ const ir::Value &NetlistContext::add_wire(const ast::ValueSymbol &symbol)
 	}
 
 	wire_cache[&symbol] = sig;
+	// Numbering static variables here orders them by declaration, rather than by
+	// their first use. Automatic variables are numbered at their nest level instead.
+	if (!ast::VariableSymbol::isKind(symbol.kind) ||
+			symbol.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Static)
+		variables.from_symbol(&symbol);
 	if (ast::NetSymbol::isKind(symbol.kind)) {
 		auto &net = symbol.as<ast::NetSymbol>();
 		if (is_special_net_type(net.netType)) {
@@ -3657,7 +3594,7 @@ void finalize_special_nets(NetlistContext &netlist)
 {
 #ifdef SLANG_NO_YOSYS
 	for (auto symbol : netlist.special_net_symbols) {
-		for (auto bit : VariableBits(Variable::from_symbol(symbol))) {
+		for (auto bit : VariableBits(netlist.variables.from_symbol(symbol))) {
 			ast::UnaryOperator op;
 			switch (symbol->netType.netKind) {
 			case ast::NetType::WAnd:
@@ -3678,7 +3615,7 @@ void finalize_special_nets(NetlistContext &netlist)
 	}
 #else
 	for (auto symbol : netlist.special_net_symbols) {
-		for (auto bit : VariableBits(Variable::from_symbol(symbol))) {
+		for (auto bit : VariableBits(netlist.variables.from_symbol(symbol))) {
 			switch (symbol->netType.netKind) {
 			case ast::NetType::WAnd:
 			case ast::NetType::TriAnd: {
@@ -3949,12 +3886,93 @@ bool NetlistContext::check_hier_ref(const ast::ValueSymbol &symbol, slang::Sourc
 	return true;
 }
 
+bool NetlistContext::is_deferred_symbol(const ast::ValueSymbol &symbol) const
+{
+	if (detected_memories.count(&symbol))
+		return false;
+	if (!ast::VariableSymbol::isKind(symbol.kind))
+		return false;
+
+	const auto &var = symbol.as<ast::VariableSymbol>();
+	if (var.lifetime != ast::VariableLifetime::Static)
+		return false;
+	if (var.kind == ast::SymbolKind::FormalArgument)
+		return true;
+
+	// Static variables declared inside a subroutine (implicit return value,
+	// static locals) are only observable through their signal if something
+	// reads it explicitly outside the inlined call evaluation.
+	for (const ast::Scope *scope = var.getParentScope(); scope;
+			scope = scope->asSymbol().getParentScope()) {
+		const ast::Symbol &parent = scope->asSymbol();
+		if (parent.kind == ast::SymbolKind::Subroutine)
+			return true;
+		if (parent.kind == ast::SymbolKind::InstanceBody)
+			return false;
+	}
+	return false;
+}
+
+void NetlistContext::emit_or_defer_driver(const VariableChunk &chunk,
+		const ast::Symbol *attr_source, DeferredDriverFn emit)
+{
+	if (chunk.variable.kind == Variable::Static && chunk.variable.get_symbol() &&
+			is_deferred_symbol(*chunk.variable.get_symbol()) &&
+			!wire_cache.count(chunk.variable.get_symbol())) {
+		auto wrapped = [this, attr_source, emit = std::move(emit)](ir::Value target) mutable {
+			if (attr_source) {
+				AttributeGuard guard(*this);
+				transfer_attrs(*this, *attr_source, guard);
+				emit(std::move(target));
+			} else {
+				emit(std::move(target));
+			}
+		};
+		deferred_drivers[chunk.variable.get_symbol()].push_back(
+				{chunk.base, chunk.length, std::move(wrapped)});
+		return;
+	}
+
+	ir::Value target = convert_static(VariableBits(chunk));
+	if (attr_source) {
+		AttributeGuard guard(*this);
+		transfer_attrs(*this, *attr_source, guard);
+		emit(std::move(target));
+	} else {
+		emit(std::move(target));
+	}
+}
+
+void NetlistContext::flush_deferred_drivers(const ast::Symbol *symbol, ir::Value signal)
+{
+	auto it = deferred_drivers.find(symbol);
+	if (it == deferred_drivers.end())
+		return;
+	auto drivers = std::move(it->second);
+	deferred_drivers.erase(it);
+
+	for (auto &driver : drivers) {
+		ir::Value target = signal.extract((int)driver.base, (int)driver.length);
+		driver.emit(std::move(target));
+	}
+}
+
 const ir::Value &NetlistContext::wire(const ast::Symbol &symbol)
 {
 	auto it = wire_cache.find(&symbol);
-	if (it == wire_cache.end())
-		wire_missing(*this, symbol);
-	return it->second;
+	if (it != wire_cache.end())
+		return it->second;
+
+	if (ast::ValueSymbol::isKind(symbol.kind) &&
+			is_deferred_symbol(symbol.as<ast::ValueSymbol>())) {
+		// A reader prompted materialization of a deferred function-local
+		// static signal. Materialize the signal and any pending drivers.
+		ir::Value sig = add_wire(symbol.as<ast::ValueSymbol>());
+		flush_deferred_drivers(&symbol, sig);
+		return wire_cache.at(&symbol);
+	}
+
+	wire_missing(*this, symbol);
 }
 
 ir::Value NetlistContext::convert_static(VariableBits bits)
@@ -4045,14 +4063,14 @@ void NetlistContext::prepare_interface_ports()
 				assert_invariant(w);
 				switch (port.direction) {
 				case ast::ArgumentDirection::In:
-					register_driven(Variable::from_symbol(&port));
+					register_driven(variables.from_symbol(&port));
 					w->port_input = true;
 					break;
 				case ast::ArgumentDirection::Out:
 					w->port_output = true;
 					break;
 				case ast::ArgumentDirection::InOut:
-					register_driven(Variable::from_symbol(&port));
+					register_driven(variables.from_symbol(&port));
 					w->port_input = true;
 					w->port_output = true;
 					break;
@@ -4066,7 +4084,7 @@ void NetlistContext::prepare_interface_ports()
 				switch (port.direction) {
 				case ast::ArgumentDirection::In:
 				case ast::ArgumentDirection::InOut:
-					register_driven(Variable::from_symbol(&port));
+					register_driven(variables.from_symbol(&port));
 					break;
 				case ast::ArgumentDirection::Ref:
 					add_diag(diag::RefUnsupported, port.location);
@@ -4135,6 +4153,11 @@ void fixup_options(SynthesisSettings &settings, slang::driver::Driver &driver)
 		d << std::string_view("--extern-modules");
 		driver.diagEngine.issue(d);
 	}
+	if (settings.no_proc.has_value()) {
+		slang::Diagnostic d(diag::DeprecatedOption, slang::SourceLocation::NoLocation);
+		d << std::string_view("--no-proc");
+		driver.diagEngine.issue(d);
+	}
 
 	if (settings.formal.value_or(false)) {
 		driver.options.defines.push_back("FORMAL=1");
@@ -4142,6 +4165,9 @@ void fixup_options(SynthesisSettings &settings, slang::driver::Driver &driver)
 	if (!settings.formal.value_or(false) && !settings.no_synthesis_define.value_or(false)) {
 		driver.options.defines.push_back("SYNTHESIS=1");
 	}
+
+	if (settings.allow_always_comb_latches.value_or(false))
+		driver.diagEngine.setSeverity(diag::LatchInferredAlwaysComb, slang::DiagnosticSeverity::Warning);
 
 	if (!settings.no_default_translate_off.value_or(false)) {
 		auto &format_list = driver.options.translateOffOptions;

@@ -1,3 +1,25 @@
+# The full-case assumption of a priority case must not gate statements which
+# come after the case (in this case, a following latch inference).
+design -reset
+read_slang <<EOF
+module leak_latch_gate(input logic s, a, d, output logic z);
+	logic x;
+	always_latch begin
+		priority case (s) 1'b1: x = d; endcase
+		if (a) z = d;
+	end
+endmodule
+module leak_latch_gold(input logic s, a, d, output logic z);
+	always_latch
+		if (a) z = d;
+endmodule
+EOF
+proc
+async2sync
+equiv_make leak_latch_gold leak_latch_gate leak_latch_equiv
+equiv_induct leak_latch_equiv
+equiv_status -assert leak_latch_equiv
+
 read_slang <<EOF
 module latch01_gate(input logic en,
 					input logic [3:0] d, output logic [3:0] q);
@@ -53,3 +75,231 @@ async2sync
 equiv_make latch02_gold latch02_gate latch02_equiv
 equiv_induct latch02_equiv
 equiv_status -assert
+
+design -reset
+read_slang --allow-always_comb-latches <<EOF
+module latch03_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+
+read_rtlil <<EOF
+module \latch03_gold
+  wire width 4 input 2 \d
+  wire input 1 \en
+  wire width 4 output 3 \q
+
+  cell $dlatch $1
+    parameter \EN_POLARITY 1
+    parameter \WIDTH 4
+    connect \D \d
+    connect \EN \en
+    connect \Q \q
+  end
+end
+EOF
+
+async2sync
+equiv_make latch03_gold latch03_gate latch03_equiv
+equiv_induct latch03_equiv
+equiv_status -assert
+
+design -reset
+read_slang --allow-always_comb-latches <<EOF
+module latch04_gate(input logic a, output logic [3:0] y);
+	function [3:0] f(input logic a);
+		if (a)
+			return 4'd1;
+	endfunction
+
+	always_comb y = f(a);
+endmodule
+EOF
+
+check -assert
+select -assert-count 4 latch04_gate/t:$dlatch
+
+# Fully covered cases in always @(*) must not infer latches.
+design -reset
+read_slang <<EOF
+module full_case_no_latch_gate(
+		input logic [3:0] s,
+		input logic [1:0] sel,
+		input logic [1:0] cs,
+		input logic [16:0] ws,
+		output logic [3:0] y, z, w, v,
+		output logic [4:0] p);
+	always @(*)
+		casez (s)
+			4'b1???: y = 4'd1;
+			4'b10??: y = 4'd2; // dead, covered by 1???
+			4'b0???: y = 4'd3;
+			4'b0000: y = 4'd4; // dead, covered by 0???
+		endcase
+
+	always @(*)
+		casez ({1'b0, sel})
+			3'b0??: z = 4'd3;
+			3'b1??: z = 4'd4; // dead, dispatch high bit is 0
+		endcase
+
+	always @(*)
+		case (cs)
+			2'b0x: w = 4'd1; // dead, literal x covers nothing
+			2'd0: w = 4'd2;
+			2'd1: w = 4'd3;
+			2'd2: w = 4'd4;
+			2'd3: w = 4'd5;
+		endcase
+
+	always @(*)
+		casex (s)
+			4'bx???: v = 4'd1;
+			4'b0???: v = 4'd2; // dead, covered by x???
+		endcase
+
+	always @(*)
+		casez (ws)
+			17'b00000000000000000: p = 5'd0;
+			17'b00000000000000001: p = 5'd1;
+			17'b0000000000000001?: p = 5'd2;
+			17'b000000000000001??: p = 5'd3;
+			17'b00000000000001???: p = 5'd4;
+			17'b0000000000001????: p = 5'd5;
+			17'b000000000001?????: p = 5'd6;
+			17'b00000000001??????: p = 5'd7;
+			17'b0000000001???????: p = 5'd8;
+			17'b000000001????????: p = 5'd9;
+			17'b00000001?????????: p = 5'd10;
+			17'b0000001??????????: p = 5'd11;
+			17'b000001???????????: p = 5'd12;
+			17'b00001????????????: p = 5'd13;
+			17'b0001?????????????: p = 5'd14;
+			17'b001??????????????: p = 5'd15;
+			17'b01???????????????: p = 5'd16;
+			17'b1????????????????: p = 5'd17;
+		endcase
+endmodule
+EOF
+select -assert-count 0 full_case_no_latch_gate/t:$dlatch
+
+# (* full_case *) suppresses latch inference even without full coverage.
+design -reset
+read_slang <<EOF
+module full_case_attr_gate(input logic [1:0] sel, output logic [3:0] y, z);
+	always @(*) begin
+		(* full_case *)
+		case (sel)
+			2'b00: y = 4'd1;
+			2'b01: y = 4'd2;
+		endcase
+	end
+
+	always @(*) begin
+		(* full_case = 1 *)
+		case (sel)
+			2'b00: z = 4'd1;
+			2'b01: z = 4'd2;
+		endcase
+	end
+endmodule
+EOF
+select -assert-count 0 full_case_attr_gate/t:$dlatch
+
+# (* full_case = 0 *) does not suppress latch inference.
+design -reset
+read_slang <<EOF
+module full_case_false_attr_gate(input logic [1:0] sel, output logic [3:0] y);
+	always @(*) begin
+		(* full_case = 0 *)
+		case (sel)
+			2'b00: y = 4'd1;
+			2'b01: y = 4'd2;
+		endcase
+	end
+endmodule
+EOF
+select -assert-count 4 full_case_false_attr_gate/t:$dlatch
+
+# A latch inferred from an always_comb block is an error by default...
+design -reset
+test_slangdiag -expect "latch inferred for variable 'latch05_gate.q' driven from always_comb procedure (override with '--allow-always_comb-latches')"
+read_slang <<EOF
+module latch05_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+
+# ...and can be downgraded to a warning with --allow-always_comb-latches
+design -reset
+test_slangdiag -expect "latch inferred for variable 'latch06_gate.q' driven from always_comb procedure (override with '--allow-always_comb-latches')"
+read_slang --allow-always_comb-latches <<EOF
+module latch06_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+
+design -reset
+read_slang --allow-always_comb-latches <<EOF
+module latch07_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+select -assert-count 4 latch07_gate/t:$dlatch
+
+# A deferred function-local variable materialized by a reader still gets its
+# latch driver and diagnostic emitted.
+design -reset
+test_slangdiag -expect "latch inferred for variable 'latch_materialize_gate.f.c' driven from always_comb procedure (override with '--allow-always_comb-latches')"
+read_slang <<EOF
+module latch_materialize_gate(input logic en, input logic a, output logic [3:0] y);
+	function [3:0] f(input logic a);
+		static logic [3:0] c;
+		c = c + 4'd1;
+		if (a)
+			return c;
+		return 4'd2;
+	endfunction
+
+	always_comb begin
+		if (en)
+			y = f(a);
+	end
+endmodule
+EOF
+
+design -reset
+read_slang --allow-always_comb-latches <<EOF
+module latch_materialize_gate(input logic en, input logic a, output logic [3:0] y);
+	function [3:0] f(input logic a);
+		static logic [3:0] c;
+		c = c + 4'd1;
+		if (a)
+			return c;
+		return 4'd2;
+	endfunction
+
+	always_comb begin
+		if (en)
+			y = f(a);
+	end
+endmodule
+EOF
+select -assert-count 8 latch_materialize_gate/t:$dlatch
+

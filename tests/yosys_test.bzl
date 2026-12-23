@@ -2,7 +2,7 @@
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-def yosys_test(name, script, data = []):
+def yosys_test(name, script, data = [], **kwargs):
     """Runs `yosys -m slang.so <script>` from the script's directory.
 
     Pass/fail is the yosys exit code, matching tests/CMakeLists.txt.
@@ -20,5 +20,6 @@ def yosys_test(name, script, data = []):
             "//src/yosys_plugin:slang.so",
             script,
         ] + data,
+        **kwargs
     )
 
