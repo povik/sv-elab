@@ -150,6 +150,9 @@ ProceduralState ProceduralState::clone() const
 	ProceduralState ret(netlist);
 	ret.predicate = predicate;
 	ret.visible_assignments = visible_assignments;
+	ret.secondary_assignments = secondary_assignments;
+	ret.may_assigned = may_assigned;
+	ret.def_assigned = def_assigned;
 	return ret;
 }
 
@@ -184,7 +187,9 @@ ProceduralContext::ProceduralContext(NetlistContext &netlist, ProcessTiming &tim
 {}
 
 ProceduralContext::~ProceduralContext()
-{}
+{
+	finalize_placeholders();
+}
 
 ProceduralState ProceduralContext::take_state()
 {
@@ -355,12 +360,16 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 		return;
 	}
 
+	record_assignment(lvalue, mask, state.enable());
+	record_secondary_assignment(lvalue, unmasked_rvalue, mask);
+
 	if (mask.is_fully_ones()) {
 		// shortcut path to support initialization of automatic variables
 		// (evaluating the background value is unavailable on the first
 		// assignment)
 		state.set(lvalue, unmasked_rvalue);
 	} else {
+		materialize_placeholders(lvalue);
 		ir::Value rvalue_background = state.evaluate(netlist, lvalue);
 		ir::Value rvalue = netlist.Bwmux(rvalue_background, unmasked_rvalue, mask);
 		state.set(lvalue, rvalue);
@@ -400,14 +409,33 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 		}
 	} else {
 		for (auto chunk : bits.chunks()) {
+			if (chunk.variable.kind != Variable::Static) {
+				subed.append(state.evaluate(netlist, chunk));
+				continue;
+			}
+
 			// We disallow mixing of blocking and non-blocking assignments to the
 			// same variable from the same process. That simplifies the handling
 			// here.
-			if (chunk.variable.kind != Variable::Static ||
-					seen_blocking_assignment.count(chunk.variable))
-				subed.append(state.evaluate(netlist, chunk));
-			else
+			if (!seen_blocking_assignment.count(chunk.variable)) {
 				subed.append(netlist.convert_static(chunk));
+				continue;
+			}
+
+			for (uint64_t i = 0; i < chunk.bitwidth(); i++) {
+				VariableBit bit = chunk[i];
+				if (!may_assigned(bit)) {
+					// No assignment to this bit happened on this path yet, so
+					// the static signal is the exact value.
+					subed.append(netlist.convert_static(VariableBits(bit)));
+					continue;
+				}
+				// If some path assigned the bit and another did not, a read here can
+				// expose the unassigned/background value.
+				if (!def_assigned(bit))
+					old_observable.insert(bit);
+				subed.append(state.evaluate(netlist, VariableBits(bit)));
+			}
 		}
 	}
 
@@ -540,6 +568,100 @@ void ProceduralContext::assign_rvalue(
 		assign_to_lvalue_with_masking(assign, *this, *analyzed_lvalue, rvalue,
 				ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
 	}
+}
+
+ir::Net ProceduralContext::placeholder(const VariableBit &bit)
+{
+	if (auto it = placeholders.find(bit); it != placeholders.end())
+		return it->second;
+
+	ir::Value sig = netlist.add_placeholder_signal(1, "unassigned");
+	ir::Net ret = sig.as_net();
+	placeholders[bit] = ret;
+	return ret;
+}
+
+ir::Net ProceduralContext::assign_enable(const VariableBit &bit)
+{
+	if (auto it = assign_enables.find(bit); it != assign_enables.end())
+		return it->second;
+	return ir::Net(Trit::S0);
+}
+
+void ProceduralContext::record_assignment(
+		const VariableBits &lvalue, const ir::Value &mask, ir::Net enabled)
+{
+	if (state.known_unreachable())
+		return;
+
+	for (uint64_t i = 0; i < lvalue.bitwidth(); i++) {
+		VariableBit bit = lvalue[i];
+		if (bit.variable.kind != Variable::Static)
+			continue;
+
+		state.may_assigned.insert(bit);
+		bool full_mask = mask.is_fully_ones() || mask[i] == Trit::S1;
+		if (full_mask)
+			state.def_assigned.insert(bit);
+
+		ir::Net en = enabled;
+		if (!full_mask) {
+			ir::Net mask_bit = mask[i];
+			en = netlist.LogicAnd(ir::Value(en), ir::Value(mask_bit));
+		}
+		if (auto it = assign_enables.find(bit); it != assign_enables.end())
+			it->second = netlist.LogicOr(ir::Value(it->second), ir::Value(en));
+		else
+			assign_enables[bit] = en;
+	}
+}
+
+void ProceduralContext::record_secondary_assignment(
+		const VariableBits &lvalue, const ir::Value &unmasked_rvalue, const ir::Value &mask)
+{
+	if (state.known_unreachable())
+		return;
+
+	for (uint64_t i = 0; i < lvalue.bitwidth(); i++) {
+		VariableBit bit = lvalue[i];
+		if (bit.variable.kind != Variable::Static)
+			continue;
+
+		ir::Value value(unmasked_rvalue[i]);
+		bool full_mask = mask.is_fully_ones() || mask[i] == Trit::S1;
+		if (!full_mask) {
+			auto it = state.secondary_assignments.find(bit);
+			ir::Net old = it != state.secondary_assignments.end() ? it->second : ir::Net(Trit::Sx);
+			value = netlist.Bwmux(ir::Value(old), value, ir::Value(mask[i]));
+		}
+		state.secondary_assignments[bit] = value.as_net();
+	}
+}
+
+void ProceduralContext::materialize_placeholders(const VariableBits &bits)
+{
+	// At a value merge point, unassigned static background bits must be
+	// represented by the per-process old-value placeholder rather than the
+	// static signal itself.
+	for (uint64_t i = 0; i < bits.bitwidth(); i++) {
+		VariableBit bit = bits[i];
+		if (bit.variable.kind == Variable::Static && !state.visible_assignments.count(bit))
+			state.set(VariableBits(bit), placeholder(bit));
+	}
+}
+
+void ProceduralContext::finalize_placeholders()
+{
+	for (auto &[bit, placeholder_net] : placeholders) {
+		// The background placeholder stands for the old value only when that
+		// value can actually be observed on a reachable path. Otherwise it is
+		// a don't-care and must not reference the driven static signal.
+		ir::Value source = old_observable.count(bit) || !comb_like_process
+								   ? netlist.convert_static(VariableBits(bit))
+								   : ir::Value(ir::Net(Trit::Sx));
+		netlist.connect(ir::Value(placeholder_net), source);
+	}
+	placeholders.clear();
 }
 
 UnrollLimitTracking::UnrollLimitTracking(NetlistContext &netlist, int limit, int call_depth_limit)
@@ -716,7 +838,7 @@ void CFGJoinStaging::finalize()
 		if (auto it = edge.visible_assignments.find(bit); it != edge.visible_assignments.end())
 			return it->second;
 		if (bit.variable.kind == Variable::Static)
-			return netlist.wire(*bit.variable.get_symbol())[bit.offset];
+			return context.placeholder(bit);
 		return Trit::Sx;
 	};
 
@@ -752,6 +874,68 @@ void CFGJoinStaging::finalize()
 
 		for (uint64_t i = 0; i < chunk.bitwidth(); i++)
 			result.visible_assignments[chunk[i]] = merged[i];
+	}
+
+	// Join assignment coverage across accepted paths: may-assigned is unioned,
+	// def-assigned is intersected.
+	for (auto &edge : inedges)
+		for (auto bit : edge.may_assigned)
+			result.may_assigned.insert(bit);
+	for (auto bit : inedges[0].def_assigned)
+		result.def_assigned.insert(bit);
+	for (size_t i = 1; i < inedges.size(); i++) {
+		std::vector<VariableBit> drop;
+		for (auto bit : result.def_assigned)
+			if (!inedges[i].def_assigned.count(bit))
+				drop.push_back(bit);
+		for (auto bit : drop)
+			result.def_assigned.erase(bit);
+	}
+
+	// Merge the secondary assignment-only tree separately. Missing values on a
+	// path fall back to X, so this tree never structurally refers to background
+	// placeholders.
+	VariableBits secondary_updated;
+	for (auto &edge : inedges)
+		for (auto &entry : edge.secondary_assignments)
+			secondary_updated.append(entry.first);
+	secondary_updated.sort_and_unify();
+
+	auto secondary_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
+		if (auto it = edge.secondary_assignments.find(bit); it != edge.secondary_assignments.end())
+			return it->second;
+		return Trit::Sx;
+	};
+
+	VariableBits secondary_muxed;
+	for (auto bit : secondary_updated) {
+		ir::Net value = secondary_value(inedges[0], bit);
+		bool same = true;
+		for (size_t i = 1; i < inedges.size(); i++) {
+			if (secondary_value(inedges[i], bit) != value) {
+				same = false;
+				break;
+			}
+		}
+		if (same)
+			result.secondary_assignments[bit] = value;
+		else
+			secondary_muxed.append(bit);
+	}
+
+	for (auto chunk : secondary_muxed.chunks()) {
+		std::vector<ir::Value> values;
+		for (auto &edge : inedges) {
+			ir::Value word;
+			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+				word.append(secondary_value(edge, chunk[i]));
+			values.push_back(std::move(word));
+		}
+
+		ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
+
+		for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+			result.secondary_assignments[chunk[i]] = merged[i];
 	}
 
 	context.state = std::move(result);

@@ -463,6 +463,9 @@ void ProceduralState::set(VariableBits lhs, ir::Value value)
 
 ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableBits vbits)
 {
+	if (known_unreachable())
+		return ir::Net(Trit::Sx).repeat(vbits.bitwidth());
+
 	ir::Value ret;
 	for (auto vbit : vbits) {
 		if (vbit.variable.kind == Variable::Dummy) {
@@ -479,6 +482,9 @@ ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableBits vbits)
 
 ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableChunk vchunk)
 {
+	if (known_unreachable())
+		return ir::Net(Trit::Sx).repeat(vchunk.bitwidth());
+
 	ir::Value ret;
 	for (uint64_t i = 0; i < vchunk.bitwidth(); i++) {
 		if (visible_assignments.count(vchunk[i])) {
@@ -1703,21 +1709,85 @@ public:
 		  queue(queue), netlist(netlist), settings(netlist.settings),
 		  mem_detect(netlist, settings, std::bind(&NetlistContext::should_dissolve, &netlist, std::placeholders::_1, nullptr), netlist.eval) {}
 
-	void handle_comb_like_process([[maybe_unused]] const ast::ProceduralBlockSymbol &symbol, const ast::Statement &body)
+	void handle_comb_like_process(const ast::ProceduralBlockSymbol &symbol, const ast::Statement &body)
 	{
 		ProceduralContext procedure(netlist, ProcessTiming::implicit);
+		procedure.comb_like_process = true;
 		body.visit(StatementExecutor(procedure));
+		procedure.finalize_placeholders();
 
 		VariableBits all_driven = procedure.all_driven();
+		VariableBits direct_bits;
+		ir::Value direct_rvalue;
 
-		// With mux lowering we emit feedback muxes for latches for now
-		VariableBits cl;
-		ir::Value cr;
 		for (auto driven_bit : all_driven) {
-			cl.append(driven_bit);
-			cr.append(procedure.state.visible_assignments.at(driven_bit));
+			// `procedure.state.visible_assignments` has the variable's
+			// final value as produced by a mux network generated from
+			// the procedure's control flow graph.
+			//
+			// To represent the variable's background value, i.e. the
+			// value it held before any assignments, we have allocated
+			// a placeholder (see `procedure.placeholders`) and used such
+			// placeholder in the mux network.
+			//
+			// `procedure.old_observable` tells us whether the placeholder
+			// ended up being an observability don't care. If so, we can
+			// tie off the placeholder to X (as is done in `finalize_placeholders`)
+			// and use the mux network as a driver for the variable's global
+			// value (either directly or through a latch if one is inferred).
+			//
+			// If instead the placeholder was observable (this happens e.g.
+			// when procedure conditionally assigned to the variable and
+			// then read from it), the placeholder needs to be connected
+			// to the variable's global value (`netlist.convert_static`)
+			// and this means we can't use the same mux network to drive
+			// the global value without introducing a loop. Instead,
+			// we drive using a secondary mux network (`secondary_assignments`).
+			// This network has no side fanouts, so unless selected for
+			// driving it gets cleaned up fully post elaboration.
+			//
+			// Any variable reads from inside the procedure are resolved
+			// through the primary network. It may have side fanouts
+			// keeping it live through synthesis even when not chosen to
+			// drive the final value.
+			ir::Value driven_value;
+			if (procedure.old_observable.count(driven_bit)) {
+				auto it = procedure.state.secondary_assignments.find(driven_bit);
+				assert_invariant(it != procedure.state.secondary_assignments.end());
+				driven_value = ir::Value(it->second);
+			} else {
+				driven_value = ir::Value(
+						procedure.state.visible_assignments.at(driven_bit));
+			}
+
+			if (procedure.def_assigned(driven_bit)) {
+				direct_bits.append(driven_bit);
+				direct_rvalue.append(driven_value);
+				continue;
+			}
+
+			// Some path reaches the end without an assignment: capture the
+			// assigned value on paths where an assignment happened, and hold
+			// the old value otherwise.
+			AttributeGuard guard(netlist);
+			transfer_attrs(netlist, symbol, guard);
+			netlist.add_dlatch(netlist.backend->new_id("dlatch"),
+					procedure.assign_enable(driven_bit), driven_value,
+					netlist.convert_static(VariableBits(driven_bit)), true);
+			netlist.driven_variables.insert(driven_bit);
+			netlist.register_driven_variables.insert(driven_bit);
 		}
-		netlist.add_continuous_driver(cl, cr);
+
+		if (symbol.procedureKind == ast::ProceduralBlockKind::AlwaysLatch &&
+				!direct_bits.empty()) {
+			for (auto chunk : direct_bits.chunks()) {
+				auto &diag = netlist.add_diag(diag::LatchNotInferred, symbol.location);
+				diag << chunk.text();
+			}
+		}
+
+		if (!direct_bits.empty())
+			netlist.add_continuous_driver(direct_bits, direct_rvalue);
 	}
 
 	void handle_ff_process(const ast::ProceduralBlockSymbol &symbol,

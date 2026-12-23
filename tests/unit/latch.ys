@@ -1,3 +1,25 @@
+# The full-case assumption of a priority case must not gate statements which
+# come after the case (in this case, a following latch inference).
+design -reset
+read_slang <<EOF
+module leak_latch_gate(input logic s, a, d, output logic z);
+	logic x;
+	always_latch begin
+		priority case (s) 1'b1: x = d; endcase
+		if (a) z = d;
+	end
+endmodule
+module leak_latch_gold(input logic s, a, d, output logic z);
+	always_latch
+		if (a) z = d;
+endmodule
+EOF
+proc
+async2sync
+equiv_make leak_latch_gold leak_latch_gate leak_latch_equiv
+equiv_induct leak_latch_equiv
+equiv_status -assert leak_latch_equiv
+
 read_slang <<EOF
 module latch01_gate(input logic en,
 					input logic [3:0] d, output logic [3:0] q);
@@ -53,3 +75,50 @@ async2sync
 equiv_make latch02_gold latch02_gate latch02_equiv
 equiv_induct latch02_equiv
 equiv_status -assert
+
+design -reset
+read_slang <<EOF
+module latch03_gate(input logic en,
+					input logic [3:0] d, output logic [3:0] q);
+	always_comb begin
+		if (en)
+			q = d;
+	end
+endmodule
+EOF
+
+read_rtlil <<EOF
+module \latch03_gold
+  wire width 4 input 2 \d
+  wire input 1 \en
+  wire width 4 output 3 \q
+
+  cell $dlatch $1
+    parameter \EN_POLARITY 1
+    parameter \WIDTH 4
+    connect \D \d
+    connect \EN \en
+    connect \Q \q
+  end
+end
+EOF
+
+async2sync
+equiv_make latch03_gold latch03_gate latch03_equiv
+equiv_induct latch03_equiv
+equiv_status -assert
+
+design -reset
+read_slang <<EOF
+module latch04_gate(input logic a, output logic [3:0] y);
+	function [3:0] f(input logic a);
+		if (a)
+			return 4'd1;
+	endfunction
+
+	always_comb y = f(a);
+endmodule
+EOF
+
+check -assert
+select -assert-count 4 latch04_gate/t:$dlatch

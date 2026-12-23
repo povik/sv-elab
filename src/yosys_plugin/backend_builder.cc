@@ -400,6 +400,14 @@ void BackendGraphBuilder::add_dffsre(std::string_view name, const ir::Net clk, c
 	bless_object(cell);
 }
 
+void BackendGraphBuilder::add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+		const ir::Value &q, bool en_polarity)
+{
+	RTLIL::Cell *cell =
+			canvas->addDlatch(canvas->uniquify(name), RTLIL::SigSpec(en.raw()), d, q, en_polarity);
+	bless_object(cell);
+}
+
 void BackendGraphBuilder::instantiate_blackbox(std::string_view cell_type, std::string_view name,
 		std::span<PortConnection> port_connections, std::span<ParameterValue> param_values)
 {

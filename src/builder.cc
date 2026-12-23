@@ -681,6 +681,12 @@ void GraphBuilder::add_dffsre(std::string_view name, const ir::Net clk, const ir
 			set_over_clear);
 }
 
+void GraphBuilder::add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+		const ir::Value &q, bool en_polarity)
+{
+	backend->add_dlatch(name, en, d, q, en_polarity);
+}
+
 GraphBuilder::~GraphBuilder()
 {}
 

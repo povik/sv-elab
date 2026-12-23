@@ -397,19 +397,28 @@ struct ProceduralState {
 	NetlistContext &netlist;
 	CFGPathPredicate::Ptr predicate;
 	Map visible_assignments;
+	Map secondary_assignments;
+	hashlib::pool<VariableBit> may_assigned;
+	hashlib::pool<VariableBit> def_assigned;
 
 	explicit ProceduralState(NetlistContext &netlist);
 	ProceduralState(const ProceduralState &) = delete;
 	ProceduralState &operator=(const ProceduralState &) = delete;
 	ProceduralState(ProceduralState &&other)
 		: netlist(other.netlist), predicate(std::move(other.predicate)),
-		  visible_assignments(std::move(other.visible_assignments))
+		  visible_assignments(std::move(other.visible_assignments)),
+		  secondary_assignments(std::move(other.secondary_assignments)),
+		  may_assigned(std::move(other.may_assigned)),
+		  def_assigned(std::move(other.def_assigned))
 	{}
 	ProceduralState &operator=(ProceduralState &&other)
 	{
 		assert(&netlist == &other.netlist);
 		predicate = std::move(other.predicate);
 		visible_assignments = std::move(other.visible_assignments);
+		secondary_assignments = std::move(other.secondary_assignments);
+		may_assigned = std::move(other.may_assigned);
+		def_assigned = std::move(other.def_assigned);
 		return *this;
 	}
 
@@ -552,6 +561,10 @@ public:
 	// and reinterpret the timing within synchronous/asynchronous branches
 	bool timing_matches_process = true;
 
+	// Set for always_comb/always_latch/always @(*) processes, whose drivers
+	// are combinational latch/direct-driver logic rather than flops.
+	bool comb_like_process = false;
+
 	EvalContext eval;
 	int effects_priority = 0;
 
@@ -618,6 +631,36 @@ private:
 
 public:
 	ProceduralState state;
+
+	// Variable bits whose pre-assignment value can actually be observed on a
+	// reachable path. Their background placeholder is connected to the static
+	// signal, and their comb output is taken from the secondary assignment-only
+	// mux network.
+	hashlib::pool<VariableBit> old_observable;
+	// Background placeholders allocated on demand when path merging or masked
+	// assignment needs a value for an unassigned static bit.
+	hashlib::dict<VariableBit, ir::Net> placeholders;
+	// Condition under which at least one explicit assignment to the bit
+	// happened; used as the latch enable.
+	hashlib::dict<VariableBit, ir::Net> assign_enables;
+
+	bool may_assigned(const VariableBit &bit) const
+	{
+		return state.may_assigned.count(bit);
+	}
+
+	bool def_assigned(const VariableBit &bit) const
+	{
+		return state.def_assigned.count(bit);
+	}
+
+	ir::Net placeholder(const VariableBit &bit);
+	ir::Net assign_enable(const VariableBit &bit);
+	void record_assignment(const VariableBits &lvalue, const ir::Value &mask, ir::Net enabled);
+	void record_secondary_assignment(
+			const VariableBits &lvalue, const ir::Value &unmasked_rvalue, const ir::Value &mask);
+	void materialize_placeholders(const VariableBits &bits);
+	void finalize_placeholders();
 
 	friend class EscapeTripwire;
 	friend class CFGJoinStaging;
@@ -919,6 +962,8 @@ struct BackendGraphBuilderBase {
 				   const ir::Net set, const ir::Net clear, const ir::Value &d, const ir::Value &q,
 				   bool clk_polarity = true, bool set_polarity = true, bool clear_polarity = true,
 				   bool set_over_clear = true) = 0;
+	virtual void add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+				   const ir::Value &q, bool en_polarity = true) = 0;
 };
 
 struct BackendGraphBuilder;
@@ -974,6 +1019,8 @@ struct GraphBuilder {
 				   const ir::Net set, const ir::Net clear, const ir::Value &d, const ir::Value &q,
 				   bool clk_polarity = true, bool set_polarity = true, bool clear_polarity = true,
 				   bool set_over_clear = true);
+	void add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d,
+				   const ir::Value &q, bool en_polarity = true);
 
     // Create a placeholder signal which will be connected to a driver using `connect` later
 	ir::Value add_placeholder_signal(uint64_t width, std::string_view name_suggestion=""sv, bool public_name=false);

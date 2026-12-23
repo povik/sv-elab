@@ -60,6 +60,8 @@ struct BackendGraphBuilder : BackendGraphBuilderBase
 			const ir::Net clear, const ir::Value &d, const ir::Value &q, bool clk_polarity = true,
 			bool set_polarity = true, bool clear_polarity = true,
 			bool set_over_clear = true) override;
+	void add_dlatch(std::string_view name, const ir::Net en, const ir::Value &d, const ir::Value &q,
+			bool en_polarity = true) override;
 
 	void instantiate_blackbox(std::string_view cell_type, std::string_view name,
 			std::span<PortConnection> port_connections,
