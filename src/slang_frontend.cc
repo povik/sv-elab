@@ -2855,7 +2855,7 @@ public:
 					&& sym.kind != ast::SymbolKind::FormalArgument)
 				return;
 
-			if (sym.kind == ast::SymbolKind::Variable
+			if (ast::VariableSymbol::isKind(sym.kind)
 					&& sym.as<ast::VariableSymbol>().lifetime == ast::VariableLifetime::Automatic)
 				return;
 
