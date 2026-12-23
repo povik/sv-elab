@@ -23,6 +23,8 @@ add_library(yosys-slang ${LIBRARY_TYPE}
     addressing.cc
     async_pattern.cc
     async_pattern.h
+    bitpattern.cc
+    bitpattern.h
     builder.cc
     calculate.cc
     diag.cc
