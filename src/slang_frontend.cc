@@ -122,7 +122,6 @@ ValuePattern svint_to_pattern(
 
 void SynthesisSettings::addOptions(slang::CommandLine &cmdLine) {
 	cmdLine.add("--dump-ast", dump_ast, "Dump the AST");
-	cmdLine.add("--no-proc", no_proc, "Disable lowering of processes");
 	cmdLine.add("--keep-hierarchy", keep_hierarchy,
 				"Keep hierarchy (experimental; may crash)");
 	cmdLine.add("--best-effort-hierarchy", best_effort_hierarchy,
@@ -169,11 +168,14 @@ void SynthesisSettings::addOptions(slang::CommandLine &cmdLine) {
 			" When set to 'error', an error is emitted if a UDP is encountered. By default, the frontend emits an error.");
 
 	// Deprecated section
+	cmdLine.add("--no-proc", no_proc,
+				"Deprecated option which has no effect. The old help description was "
+				"\"Disable lowering of processes\"");
 	cmdLine.add("--compat-mode", compat_mode,
-				"Deprecated option which is effectively always on. The old help message was "
+				"Deprecated option which is effectively always on. The old help description was "
 				"\"Be relaxed about the synthesis semantics of some language constructs\"");
 	cmdLine.add("--extern-modules", extern_modules,
-				"Deprecated option which is effectively always on. The old help message was "
+				"Deprecated option which is effectively always on. The old help description was "
 				"\"Import as an instantiable blackbox any module which was previously "
 				"loaded into the current design with a Yosys command; this allows composing "
 				"hierarchy of SystemVerilog and non-SystemVerilog modules\"");
@@ -4149,6 +4151,11 @@ void fixup_options(SynthesisSettings &settings, slang::driver::Driver &driver)
 	if (settings.extern_modules.has_value()) {
 		slang::Diagnostic d(diag::DeprecatedOption, slang::SourceLocation::NoLocation);
 		d << std::string_view("--extern-modules");
+		driver.diagEngine.issue(d);
+	}
+	if (settings.no_proc.has_value()) {
+		slang::Diagnostic d(diag::DeprecatedOption, slang::SourceLocation::NoLocation);
+		d << std::string_view("--no-proc");
 		driver.diagEngine.issue(d);
 	}
 
