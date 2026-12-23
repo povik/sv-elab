@@ -73,8 +73,7 @@ RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(
 	auto &construct = context.escape_stack.back();
 	construct.kind = kind;
 	construct.flag = flag;
-	context.do_simple_assign(
-			statement->sourceRange.start(), flag, ir::Net(Trit::S0), true);
+	context.do_simple_assign(statement->sourceRange.start(), flag, ir::Net(Trit::S0), true);
 }
 
 ProcessTiming::ProcessTiming(Kind kind) : kind(kind)
@@ -111,8 +110,7 @@ RegisterEscapeConstructGuard::~RegisterEscapeConstructGuard()
 
 ProceduralContext::ProceduralContext(NetlistContext &netlist, ProcessTiming &timing)
 	: unroll_limit(netlist, netlist.settings.unroll_limit(), netlist.settings.call_depth_limit()),
-	  netlist(netlist), timing(timing),
-	  eval(*this)
+	  netlist(netlist), timing(timing), eval(*this)
 {
 #ifndef SLANG_MUX_LOWERING
 	root_case = std::make_unique<Case>();
@@ -551,23 +549,21 @@ bool UnrollLimitTracking::unroll_tick(const ast::Statement *symbol)
 	return true;
 }
 
-bool UnrollLimitTracking::enter_call(const ast::SubroutineSymbol &subroutine,
-		slang::SourceRange range)
+bool UnrollLimitTracking::enter_call(
+		const ast::SubroutineSymbol &subroutine, slang::SourceRange range)
 {
 	if (call_error_issued)
 		return false;
 
 	if (call_depth >= call_depth_limit) {
-		auto &diag = netlist.add_diag(diag::CallDepthLimitReached, range)
-				<< call_depth_limit;
+		auto &diag = netlist.add_diag(diag::CallDepthLimitReached, range) << call_depth_limit;
 
 		// Report the (partial) call stack we got here through, innermost
 		// first. Collapse repeated call sites so that direct recursion
 		// does not flood the diagnostic with identical notes.
 		std::vector<slang::SourceRange> seen;
 		for (auto it = active_calls.rbegin(); it != active_calls.rend(); it++) {
-			if (it->range == range
-					|| std::find(seen.begin(), seen.end(), it->range) != seen.end())
+			if (it->range == range || std::find(seen.begin(), seen.end(), it->range) != seen.end())
 				continue;
 			seen.push_back(it->range);
 			diag.addNote(diag::NoteCallChain, it->range) << it->subroutine->name;

@@ -561,8 +561,8 @@ static const ast::Statement *unwrap_statement(const ast::Statement *statement)
 	return statement;
 }
 
-struct StatementExecutor : public ast::ASTVisitor<StatementExecutor,
-		ast::VisitFlags::Statements | ast::VisitFlags::Bad>
+struct StatementExecutor
+	: public ast::ASTVisitor<StatementExecutor, ast::VisitFlags::Statements | ast::VisitFlags::Bad>
 {
 public:
 	NetlistContext &netlist;

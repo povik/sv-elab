@@ -492,7 +492,7 @@ ir::Value GraphBuilder::Unop(ast::UnaryOperator op, ir::Value a, bool a_signed, 
 				return ir::Value(TritVector::undef(y_width));
 			return ir::Value(
 					ext.not_().adc(TritVector::zeros(y_width), Trit::S1).slice(0, y_width));
-		case ast::UnaryOperator::BitwiseNot:  return ir::Value(ext.not_());
+		case ast::UnaryOperator::BitwiseNot: return ir::Value(ext.not_());
 		case ast::UnaryOperator::BitwiseAnd:
 			return ir::Value(TritVector(reduce_and(ac), 1).extended(y_width, false));
 		case ast::UnaryOperator::BitwiseOr:
@@ -676,7 +676,6 @@ void GraphBuilder::add_dffsre(std::string_view name, const ir::Net clk, const ir
 }
 
 GraphBuilder::~GraphBuilder()
-{
-}
+{}
 
 }; // namespace slang_frontend

@@ -35,9 +35,9 @@
 #include "slang/text/SourceSnippet.h"
 #include "slang/util/VersionInfo.h"
 
-#include "driver.h"
 #include "backend_builder.h"
 #include "diag.h"
+#include "driver.h"
 #include "slang_frontend.h"
 #include "version.h"
 
@@ -151,7 +151,8 @@ const std::optional<RTLIL::Const> convert_const_rtlil(
 	} else if (constval.isReal()) {
 		slang::real_t real = constval.convertToReal().real();
 		std::string str = std::to_string(real.v);
-		// see https://github.com/YosysHQ/yosys/blob/b8d84f8235d3f04af7ad669fac111740612fe7ba/frontends/verific/verific.cc#L314
+		// see
+		// https://github.com/YosysHQ/yosys/blob/b8d84f8235d3f04af7ad669fac111740612fe7ba/frontends/verific/verific.cc#L314
 		RTLIL::Const c(str);
 		c.flags |= RTLIL::CONST_FLAG_REAL;
 		return c;

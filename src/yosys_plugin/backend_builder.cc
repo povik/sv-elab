@@ -157,8 +157,8 @@ ir::Value BackendGraphBuilder::Biop(ast::BinaryOperator op, ir::Value a, ir::Val
 	if (a.is_fully_const() && b.is_fully_const()) {
 #define OP(type)                                                                                   \
 	if (rtlil_op == ID($##type))                                                                   \
-		return RTLIL::const_##type(                                                                \
-				ir::to_rtlil(a.as_const()), ir::to_rtlil(b.as_const()), a_signed, b_signed, y_width);
+		return RTLIL::const_##type(ir::to_rtlil(a.as_const()), ir::to_rtlil(b.as_const()),         \
+				a_signed, b_signed, y_width);
 		OP(add)
 		OP(sub)
 		OP(mul)
@@ -232,7 +232,8 @@ ir::Value BackendGraphBuilder::Unop(
 		bool have_const = false;
 #define OP(type)                                                                                   \
 	if (rtlil_op == ID($##type)) {                                                                 \
-		const_result = RTLIL::const_##type(ir::to_rtlil(a.as_const()), {}, a_signed, false, y_width); \
+		const_result =                                                                             \
+				RTLIL::const_##type(ir::to_rtlil(a.as_const()), {}, a_signed, false, y_width);     \
 		have_const = true;                                                                         \
 	}
 		OP(pos)
@@ -532,8 +533,8 @@ void BackendGraphBuilder::emit_meminit_cell(
 	cell->setParam(ID::WIDTH, mem->width);
 	cell->setPort(ID::ADDR,
 			mem->start_offset + (big_endian ? (mem->size - word_offset - nwords) : word_offset));
-	cell->setPort(
-			ID::DATA, big_endian ? reverse_data(ir::to_rtlil(data), mem->width) : ir::to_rtlil(data));
+	cell->setPort(ID::DATA,
+			big_endian ? reverse_data(ir::to_rtlil(data), mem->width) : ir::to_rtlil(data));
 	cell->setPort(ID::EN, ir::to_rtlil(mask));
 	bless_object(cell);
 }
@@ -582,8 +583,7 @@ void BackendGraphBuilder::add_memory_init(
 		data1.append(TritVector(Trit::Sx, width - length));
 		mask1.append(TritVector(Trit::S1, length));
 		mask1.append(TritVector(Trit::S0, width - length));
-		emit_meminit_cell(rtlil_memory, (bit_offset + processed) / width, big_endian,
-				data1, mask1);
+		emit_meminit_cell(rtlil_memory, (bit_offset + processed) / width, big_endian, data1, mask1);
 		processed += length;
 	}
 
@@ -595,7 +595,7 @@ ir::Value BackendGraphBuilder::add_placeholder_signal(
 {
 	log_assert(width <= (uint64_t)std::numeric_limits<int>::max());
 	std::string name;
-	if (public_name) {		
+	if (public_name) {
 		// Names come from symbol hierarchy paths, which can collide for distinct
 		// AST symbols (e.g. function locals of different class specializations,
 		// or duplicate net declarations under compatibility modes).
