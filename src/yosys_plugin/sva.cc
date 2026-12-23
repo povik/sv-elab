@@ -34,20 +34,14 @@ void process_sva_property(const ast::ConcurrentAssertionStatement &statement,
 	const ast::AssertionExpr *expr = &top_expr;
 	slang::SourceRange source_range = expr->syntax ? expr->syntax->sourceRange() : statement.sourceRange;
 
-	// Extract disable iff condition if present; the extracted switch
-	// needs to live until the end of the function to be picked up
-	// by set_effects_trigger
-	std::optional<SwitchHelper> switch_;
-	auto guard = slang::ScopeGuard([&] {
-		if (switch_.has_value()) {
-			switch_->exit_branch();
-			switch_->finish(netlist);
-		}
-	});
+	// Restrict the assertion's active path while processing a disable iff.
+	ProceduralState saved_state = procedural.state.clone();
+	auto guard = slang::ScopeGuard([&] { procedural.state = std::move(saved_state); });
 	if (ast::DisableIffAssertionExpr::isKind(expr->kind)) {
 		auto &disable = expr->as<ast::DisableIffAssertionExpr>();
-		switch_.emplace(procedural, netlist.ReduceBool(procedural.eval.sva(disable.condition)));
-		switch_->enter_branch({Trit::S0});
+		ir::Net cond = netlist.ReduceBool(procedural.eval.sva(disable.condition));
+		// Discard the disable-true branch; the state keeps the active !cond path.
+		(void)procedural.state.branch(cond);
 		expr = &disable.expr;
 		source_range = expr->syntax ? expr->syntax->sourceRange() : statement.sourceRange;
 	}

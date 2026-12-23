@@ -7,6 +7,7 @@
 // clang-format off
 #pragma once
 #include <variant>
+#include <cassert>
 #include <tuple>
 #include <cstdint>
 #include <string_view>
@@ -148,6 +149,7 @@ inline void log_debug(const char*, ...)
 namespace ast = ::slang::ast;
 struct NetlistContext;
 class ProceduralContext;
+class CFGJoinStaging;
 class RegisterEscafeConstructGuard;
 class EnterAutomaticScopeGuard;
 class VariableBits;
@@ -348,6 +350,63 @@ public:
 	bool is_special_net();
 };
 
+struct VariableBit
+{
+	Variable variable;
+	uint64_t offset;
+
+	typedef std::tuple<Variable, uint64_t> Label;
+	Label label() const { return std::make_tuple(variable, offset); }
+
+	bool operator==(const VariableBit &other) const { return label() == other.label(); }
+	bool operator<(const VariableBit &other) const { return label() < other.label(); }
+#if YS_HASHING_VERSION >= 1
+	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const
+	{
+		h.eat(label());
+		return h;
+	}
+#else
+	int hash() const { return hashlib::hash_ops<Label>::hash(label()); }
+#endif
+
+	std::string index_text() const;
+	std::string text() const;
+};
+
+struct ProceduralState {
+	using Map = hashlib::dict<VariableBit, ir::Net>;
+
+	NetlistContext &netlist;
+	Map visible_assignments;
+	// Path predicate: true when a control flow path leading to this state is
+	// taken.
+	ir::Net enable = Trit::S1;
+
+	explicit ProceduralState(NetlistContext &netlist) : netlist(netlist) {}
+	ProceduralState(const ProceduralState &) = delete;
+	ProceduralState &operator=(const ProceduralState &) = delete;
+	ProceduralState(ProceduralState &&other)
+		: netlist(other.netlist), visible_assignments(std::move(other.visible_assignments)),
+		  enable(std::move(other.enable))
+	{}
+	ProceduralState &operator=(ProceduralState &&other)
+	{
+		assert(&netlist == &other.netlist);
+		visible_assignments = std::move(other.visible_assignments);
+		enable = std::move(other.enable);
+		return *this;
+	}
+
+	ProceduralState clone() const;
+	ProceduralState branch(ir::Net condition);
+	bool known_unreachable() const { return enable == Trit::S0; }
+
+	void set(VariableBits lhs, ir::Value value);
+	ir::Value evaluate(NetlistContext &netlist, VariableBits vbits);
+	ir::Value evaluate(NetlistContext &netlist, VariableChunk vchunk);
+};
+
 struct EvalContext {
 	NetlistContext &netlist;
 	ProceduralContext *procedural;
@@ -479,14 +538,11 @@ public:
 	EvalContext eval;
 	int effects_priority = 0;
 
-	ir::Net enabled = Trit::S1;
-
 	// only used when timing.kind==ProcessTiming::Initial
 	hashlib::dict<VariableBit, Trit> initial_locals_state;
 	std::vector<ir::WritePort *> preceding_memwr;
 
 private:
-	int flag_counter = 0;
 	hashlib::dict<Variable, slang::SourceLocation> seen_blocking_assignment;
 	hashlib::dict<Variable, slang::SourceLocation> seen_nonblocking_assignment;
 
@@ -498,6 +554,9 @@ public:
 	// ProceduralContext without inheriting the ProcessTiming
 	void inherit_state(ProceduralContext &other);
 	VariableBits all_driven();
+
+	// Move out the current state and leave an unreachable state behind.
+	ProceduralState take_state();
 
 	// Return an enable signal for the current procedural path
 	ir::Net case_enable();
@@ -514,9 +573,9 @@ public:
 
 public:
 	struct EscapeFrame {
-		// A virtual variable: initialized to zero but assigned one once
-		// we are escaping via this or an upper level escape construct
-		Variable flag;
+		// The node that receives the current state when escaping through
+		// this construct.
+		CFGJoinStaging *target = nullptr;
 
 		// Non-zero if this is a function
 		const ast::SubroutineSymbol *subroutine = nullptr;
@@ -530,7 +589,6 @@ public:
 
 	using EscapeConstructKind = EscapeFrame::EscapeConstructKind;
 
-	Variable get_disable_flag();
 	const ast::SubroutineSymbol *get_current_subroutine();
 	void signal_escape(slang::SourceLocation loc, EscapeConstructKind kind);
 
@@ -538,30 +596,27 @@ private:
 	std::vector<EscapeFrame> escape_stack;
 
 public:
-	struct VariableState {
-		using Map = hashlib::dict<VariableBit, ir::Net>;
-
-		Map visible_assignments;
-
-		void set(VariableBits lhs, ir::Value value);
-		ir::Value evaluate(NetlistContext &netlist, VariableBits vbits);
-		ir::Value evaluate(NetlistContext &netlist, VariableChunk vchunk);
-
-		struct Snapshot {
-			Map revert;
-			hashlib::pool<VariableBit> revert_erase;
-		};
-
-		void save(Snapshot &snap);
-		std::pair<VariableBits, ir::Value> restore(Snapshot &snap);
-
-	private:
-		Snapshot pending;
-	};
-
-	VariableState vstate;
+	ProceduralState state;
 
 	friend class RegisterEscapeConstructGuard;
+};
+
+class CFGJoinStaging {
+public:
+	explicit CFGJoinStaging(ProceduralContext &context);
+	~CFGJoinStaging();
+
+	void add_inedge(ProceduralState state);
+
+	CFGJoinStaging(const CFGJoinStaging &) = delete;
+	CFGJoinStaging &operator=(const CFGJoinStaging &) = delete;
+
+private:
+	ProceduralContext &context;
+	std::vector<ProceduralState> inedges;
+	bool finalized = false;
+
+	void finalize();
 };
 
 using EscapeConstructKind = ProceduralContext::EscapeFrame::EscapeConstructKind;
@@ -572,14 +627,13 @@ class RegisterEscapeConstructGuard {
 public:
 	RegisterEscapeConstructGuard(ProceduralContext &context,
 								 EscapeConstructKind kind,
-								 const ast::SubroutineSymbol *subroutine);
+								 const ast::SubroutineSymbol *subroutine,
+								 CFGJoinStaging &target);
 	RegisterEscapeConstructGuard(ProceduralContext &context,
 								 EscapeConstructKind kind,
-								 const ast::Statement *statement);
+								 const ast::Statement *statement,
+								 CFGJoinStaging &target);
 	~RegisterEscapeConstructGuard();
-
-	// Variable which signals we are escaping
-	const Variable flag;
 
 private:
 	ProceduralContext &context;
@@ -614,6 +668,19 @@ struct BackendGraphBuilderBase {
 	virtual ir::Value Shiftx(ir::Value a, ir::Value s, bool s_signed, uint64_t result_width) = 0;
 
 	virtual ir::Value Mux(ir::Value a, ir::Value b, ir::Net s) = 0;
+
+	// Parallel mux. `a` is the default word, `b` contains `s.size()`
+	// words, and `s` selects between them. On a multi-hot `s` signal the
+	// output is `X`.
+	virtual ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s)
+	{
+		assert(b.size() == a.size() * s.size());
+		ir::Value ret = a;
+		unsigned width = a.size();
+		for (int i = (int)s.size() - 1; i >= 0; i--)
+			ret = Mux(ret, b.extract(i * width, width), s[i]);
+		return ret;
+	}
 
     // Create a placeholder signal which will be connected to a driver using `connect` later
 	virtual ir::Value add_placeholder_signal(uint64_t width, std::string_view name_suggestion=""sv, bool public_name=false) = 0;
@@ -712,6 +779,7 @@ struct GraphBuilder {
 	ir::Net LogicOr(ir::Value a, ir::Value b);
 	ir::Net LogicNot(ir::Value a);
 	ir::Value Mux(ir::Value a, ir::Value b, ir::Net s);
+	ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s);
 	ir::Value Neg(ir::Value a, bool signed_);
 	ir::Value Not(ir::Value a);
 	ir::Value Unop(ast::UnaryOperator op, ir::Value a, bool a_signed, uint64_t y_width);

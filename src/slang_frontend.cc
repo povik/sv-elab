@@ -447,9 +447,7 @@ const ast::InstanceBodySymbol &get_instance_body(SynthesisSettings &settings, co
 		return instance.body;
 }
 
-using VariableState = ProceduralContext::VariableState;
-
-void VariableState::set(VariableBits lhs, ir::Value value)
+void ProceduralState::set(VariableBits lhs, ir::Value value)
 {
 	assert_invariant(lhs.bitwidth() == (uint64_t)value.size());
 
@@ -459,18 +457,11 @@ void VariableState::set(VariableBits lhs, ir::Value value)
 		if (visible_assignments.count(bit) && visible_assignments.at(bit) == value[i])
 			continue;
 
-		if (!pending.revert.count(bit) && !pending.revert_erase.count(bit)) {
-			if (visible_assignments.count(bit))
-				pending.revert[bit] = visible_assignments.at(bit);
-			else
-				pending.revert_erase.insert(bit);
-		}
-
 		visible_assignments[bit] = value[i];
 	}
 }
 
-ir::Value VariableState::evaluate(NetlistContext &netlist, VariableBits vbits)
+ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableBits vbits)
 {
 	ir::Value ret;
 	for (auto vbit : vbits) {
@@ -486,7 +477,7 @@ ir::Value VariableState::evaluate(NetlistContext &netlist, VariableBits vbits)
 	return ret;
 }
 
-ir::Value VariableState::evaluate(NetlistContext &netlist, VariableChunk vchunk)
+ir::Value ProceduralState::evaluate(NetlistContext &netlist, VariableChunk vchunk)
 {
 	ir::Value ret;
 	for (uint64_t i = 0; i < vchunk.bitwidth(); i++) {
@@ -498,35 +489,6 @@ ir::Value VariableState::evaluate(NetlistContext &netlist, VariableChunk vchunk)
 		}
 	}
 	return ret;
-}
-
-void VariableState::save(Snapshot &snap)
-{
-	std::swap(pending, snap);
-}
-
-std::pair<VariableBits, ir::Value> VariableState::restore(Snapshot &snap)
-{
-	VariableBits lreverted;
-	ir::Value rreverted;
-
-	for (auto pair : pending.revert)
-		lreverted.append(pair.first);
-	for (auto bit : pending.revert_erase)
-		lreverted.append(bit);
-	lreverted.sort();
-
-	rreverted.reserve(lreverted.bitwidth());
-	for (auto bit : lreverted)
-		rreverted.append(visible_assignments.at(bit));
-
-	for (auto pair : pending.revert)
-		visible_assignments[pair.first] = pair.second;
-	for (auto bit : pending.revert_erase)
-		visible_assignments.erase(bit);
-
-	std::swap(snap, pending);
-	return {lreverted, rreverted};
 }
 
 int EvalContext::find_nest_level(const ast::Scope *scope)
@@ -1753,7 +1715,7 @@ public:
 		ir::Value cr;
 		for (auto driven_bit : all_driven) {
 			cl.append(driven_bit);
-			cr.append(procedure.vstate.visible_assignments.at(driven_bit));
+			cr.append(procedure.state.visible_assignments.at(driven_bit));
 		}
 		netlist.add_continuous_driver(cl, cr);
 	}
@@ -1787,7 +1749,7 @@ public:
 		struct Aload {
 			ir::Net trigger;
 			bool trigger_polarity;
-			VariableState values;
+			ProceduralState values;
 			const ast::Statement *ast_node;
 		};
 		std::vector<Aload> aloads;
@@ -1815,7 +1777,7 @@ public:
 			driven.append(branch.all_driven());
 
 			aloads.push_back({
-				sig.as_net(), async_branch.polarity, branch.vstate, &async_branch.body
+				sig.as_net(), async_branch.polarity, std::move(branch.state), &async_branch.body
 			});
 			// TODO: check for non-constant load values and warn about sim/synth mismatch
 		}
@@ -1846,7 +1808,7 @@ public:
 
 			for (VariableChunk driven_chunk : driven.chunks()) {
 				const ast::Type *type = &driven_chunk.variable.get_symbol()->getType();
-				ir::Value assigned = sync_branch.vstate.evaluate(netlist, driven_chunk);
+				ir::Value assigned = sync_branch.state.evaluate(netlist, driven_chunk);
 
 				AttributeGuard guard(netlist);
 				transfer_attrs(netlist, symbol, guard);

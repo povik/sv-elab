@@ -37,6 +37,7 @@ struct BackendGraphBuilder : BackendGraphBuilderBase
 	ir::Value Shift(ir::Value a, ir::Value s, bool s_signed, uint64_t result_width) override;
 	ir::Value Shiftx(ir::Value a, ir::Value s, bool s_signed, uint64_t result_width) override;
 	ir::Value Mux(ir::Value a, ir::Value b, ir::Net s) override;
+	ir::Value Pmux(ir::Value a, ir::Value b, ir::Value s) override;
 
 	ir::Value add_placeholder_signal(uint64_t width, std::string_view name_suggestion = ""sv,
 			bool public_name = false) override;

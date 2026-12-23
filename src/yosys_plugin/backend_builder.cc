@@ -70,6 +70,14 @@ ir::Value BackendGraphBuilder::Mux(ir::Value a, ir::Value b, ir::Net s)
 	return y;
 }
 
+ir::Value BackendGraphBuilder::Pmux(ir::Value a, ir::Value b, ir::Value s)
+{
+	assert_invariant(b.size() == a.size() * s.size());
+	auto [id, y] = add_y_wire(a.size());
+	bless_object(canvas->addPmux(id, a, b, s, y));
+	return y;
+}
+
 ir::Value BackendGraphBuilder::Bwmux(ir::Value a, ir::Value b, ir::Value s)
 {
 	auto [id, y] = add_y_wire(a.size());

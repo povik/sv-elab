@@ -49,28 +49,27 @@ EnterAutomaticScopeGuard::~EnterAutomaticScopeGuard()
 }
 
 RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(ProceduralContext &context,
-		EscapeConstructKind kind, const ast::SubroutineSymbol *subroutine)
-	: flag(Variable::escape_flag(context.flag_counter++)), context(context)
+		EscapeConstructKind kind, const ast::SubroutineSymbol *subroutine, CFGJoinStaging &target)
+	: context(context)
 {
 	assert(kind == EscapeConstructKind::FunctionBody);
 	context.escape_stack.emplace_back();
 	auto &construct = context.escape_stack.back();
 	construct.kind = kind;
 	construct.subroutine = subroutine;
-	construct.flag = flag;
-	context.do_simple_assign(subroutine->location, flag, ir::Net(Trit::S0), true);
+	construct.target = &target;
 }
 
-RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(
-		ProceduralContext &context, EscapeConstructKind kind, const ast::Statement *statement)
-	: flag(Variable::escape_flag(context.flag_counter++)), context(context)
+RegisterEscapeConstructGuard::RegisterEscapeConstructGuard(ProceduralContext &context,
+		EscapeConstructKind kind, [[maybe_unused]] const ast::Statement *statement,
+		CFGJoinStaging &target)
+	: context(context)
 {
 	assert_invariant(kind == EscapeConstructKind::Loop || kind == EscapeConstructKind::LoopBody);
 	context.escape_stack.emplace_back();
 	auto &construct = context.escape_stack.back();
 	construct.kind = kind;
-	construct.flag = flag;
-	context.do_simple_assign(statement->sourceRange.start(), flag, ir::Net(Trit::S0), true);
+	construct.target = &target;
 }
 
 ProcessTiming::ProcessTiming(Kind kind) : kind(kind)
@@ -79,16 +78,19 @@ ProcessTiming::ProcessTiming(Kind kind) : kind(kind)
 ProcessTiming ProcessTiming::implicit(ProcessTiming::Implicit);
 ProcessTiming ProcessTiming::initial(ProcessTiming::Initial);
 
-void ProceduralContext::signal_escape(slang::SourceLocation loc, EscapeConstructKind kind)
+void ProceduralContext::signal_escape(
+		[[maybe_unused]] slang::SourceLocation loc, EscapeConstructKind kind)
 {
 	auto it = escape_stack.rbegin();
 	while (it != escape_stack.rend()) {
-		do_simple_assign(loc, it->flag, ir::Net(Trit::S1), true);
 		if (it->kind == kind)
 			break;
 		it++;
 	}
 	assert_invariant(it != escape_stack.rend());
+	ProceduralState escaped = take_state();
+	if (it->target)
+		it->target->add_inedge(std::move(escaped));
 }
 
 const ast::SubroutineSymbol *ProceduralContext::get_current_subroutine()
@@ -105,13 +107,37 @@ RegisterEscapeConstructGuard::~RegisterEscapeConstructGuard()
 	context.escape_stack.pop_back();
 }
 
+ProceduralState ProceduralState::clone() const
+{
+	ProceduralState ret(netlist);
+	ret.visible_assignments = visible_assignments;
+	ret.enable = enable;
+	return ret;
+}
+
+ProceduralState ProceduralState::branch(ir::Net condition)
+{
+	ProceduralState ret = clone();
+	ret.enable = netlist.LogicAnd(enable, condition);
+	enable = netlist.LogicAnd(enable, netlist.LogicNot(condition));
+	return ret;
+}
+
 ProceduralContext::ProceduralContext(NetlistContext &netlist, ProcessTiming &timing)
 	: unroll_limit(netlist, netlist.settings.unroll_limit(), netlist.settings.call_depth_limit()),
-	  netlist(netlist), timing(timing), eval(*this)
+	  netlist(netlist), timing(timing), eval(*this), state(netlist)
 {}
 
 ProceduralContext::~ProceduralContext()
 {}
+
+ProceduralState ProceduralContext::take_state()
+{
+	ProceduralState ret = std::move(state);
+	state = ProceduralState(netlist);
+	state.enable = Trit::S0;
+	return ret;
+}
 
 void ProceduralContext::inherit_state(ProceduralContext &other)
 {
@@ -122,14 +148,13 @@ void ProceduralContext::inherit_state(ProceduralContext &other)
 	seen_blocking_assignment = other.seen_blocking_assignment;
 	seen_nonblocking_assignment = other.seen_nonblocking_assignment;
 	preceding_memwr = other.preceding_memwr;
-	vstate = other.vstate;
-	flag_counter = other.flag_counter;
+	state = other.state.clone();
 }
 
 VariableBits ProceduralContext::all_driven()
 {
 	VariableBits all_driven;
-	for (auto pair : vstate.visible_assignments) {
+	for (auto pair : state.visible_assignments) {
 		all_driven.append(pair.first);
 	}
 
@@ -148,7 +173,7 @@ ir::Net ProceduralContext::case_enable()
 	if (timing.kind == ProcessTiming::Initial) {
 		return Trit::S1;
 	}
-	return enabled;
+	return state.enable;
 }
 
 void crop_zero_mask(const ir::Value &mask, ir::Value &target)
@@ -279,11 +304,11 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 		// shortcut path to support initialization of automatic variables
 		// (evaluating the background value is unavailable on the first
 		// assignment)
-		vstate.set(lvalue, unmasked_rvalue);
+		state.set(lvalue, unmasked_rvalue);
 	} else {
-		ir::Value rvalue_background = vstate.evaluate(netlist, lvalue);
+		ir::Value rvalue_background = state.evaluate(netlist, lvalue);
 		ir::Value rvalue = netlist.Bwmux(rvalue_background, unmasked_rvalue, mask);
-		vstate.set(lvalue, rvalue);
+		state.set(lvalue, rvalue);
 	}
 }
 
@@ -325,7 +350,7 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 			// here.
 			if (chunk.variable.kind != Variable::Static ||
 					seen_blocking_assignment.count(chunk.variable))
-				subed.append(vstate.evaluate(netlist, chunk));
+				subed.append(state.evaluate(netlist, chunk));
 			else
 				subed.append(netlist.convert_static(chunk));
 		}
@@ -462,14 +487,6 @@ void ProceduralContext::assign_rvalue(
 	}
 }
 
-Variable ProceduralContext::get_disable_flag()
-{
-	if (escape_stack.empty())
-		return Variable();
-	else
-		return escape_stack.back().flag;
-}
-
 UnrollLimitTracking::UnrollLimitTracking(NetlistContext &netlist, int limit, int call_depth_limit)
 	: netlist(netlist), limit(limit), call_depth_limit(call_depth_limit)
 {}
@@ -551,6 +568,95 @@ void UnrollLimitTracking::exit_call()
 	active_calls.pop_back();
 	if (--call_depth == 0)
 		call_error_issued = false;
+}
+
+CFGJoinStaging::CFGJoinStaging(ProceduralContext &context) : context(context)
+{}
+
+CFGJoinStaging::~CFGJoinStaging()
+{
+	assert_invariant(!finalized);
+	finalize();
+	finalized = true;
+}
+
+void CFGJoinStaging::add_inedge(ProceduralState state)
+{
+	if (state.known_unreachable())
+		return;
+	inedges.push_back(std::move(state));
+}
+
+void CFGJoinStaging::finalize()
+{
+	assert_invariant(!finalized);
+	auto &netlist = context.netlist;
+
+	if (inedges.empty()) {
+		context.state = ProceduralState(netlist);
+		context.state.enable = Trit::S0;
+		return;
+	}
+
+	if (inedges.size() == 1) {
+		context.state = std::move(inedges[0]);
+		return;
+	}
+
+	VariableBits updated;
+	for (auto &edge : inedges)
+		for (auto &entry : edge.visible_assignments)
+			updated.append(entry.first);
+	updated.sort_and_unify();
+
+	ir::Value inedge_enables;
+	for (auto &edge : inedges)
+		inedge_enables.append(edge.enable);
+
+	ProceduralState result(netlist);
+	result.enable = netlist.ReduceBool(inedge_enables);
+
+	auto edge_value = [&](const ProceduralState &edge, const VariableBit &bit) -> ir::Net {
+		if (auto it = edge.visible_assignments.find(bit); it != edge.visible_assignments.end())
+			return it->second;
+		if (bit.variable.kind == Variable::Static)
+			return netlist.wire(*bit.variable.get_symbol())[bit.offset];
+		return Trit::Sx;
+	};
+
+	VariableBits muxed;
+	for (auto bit : updated) {
+		ir::Net value = edge_value(inedges[0], bit);
+		bool same = true;
+		for (size_t i = 1; i < inedges.size(); i++) {
+			if (edge_value(inedges[i], bit) != value) {
+				same = false;
+				break;
+			}
+		}
+		if (same)
+			result.visible_assignments[bit] = value;
+		else
+			muxed.append(bit);
+	}
+
+	// TODO: Muxing is currently driven directly by the inedge enable
+	// signals. Optimize this later (e.g. leverage mutual exclusivity of
+	// the selects or simplify redundant enable conditions).
+	for (auto chunk : muxed.chunks()) {
+		ir::Value words;
+		for (auto &edge : inedges)
+			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+				words.append(edge_value(edge, chunk[i]));
+
+		ir::Value merged =
+				netlist.Pmux(ir::Net(Trit::Sx).repeat(chunk.bitwidth()), words, inedge_enables);
+
+		for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+			result.visible_assignments[chunk[i]] = merged[i];
+	}
+
+	context.state = std::move(result);
 }
 
 }; // namespace slang_frontend

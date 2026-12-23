@@ -144,6 +144,12 @@ ir::Value GraphBuilder::Mux(ir::Value a, ir::Value b, ir::Net s)
 	return backend->Mux(a, b, s);
 }
 
+ir::Value GraphBuilder::Pmux(ir::Value a, ir::Value b, ir::Value s)
+{
+	assert_invariant(b.size() == a.size() * s.size());
+	return backend->Pmux(a, b, s);
+}
+
 ir::Value GraphBuilder::Bwmux(ir::Value a, ir::Value b, ir::Value s)
 {
 	assert_invariant(a.size() == b.size());
