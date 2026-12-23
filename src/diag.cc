@@ -155,6 +155,7 @@ DiagCode NoteMissingAsynchronousAssign(DiagSubsystem::Netlist, 1102);
 DiagCode NoteSynchronousBranchAssign(DiagSubsystem::Netlist, 1103);
 DiagCode DualEdgeSetResetUnsupported(DiagSubsystem::Netlist, 1104);
 DiagCode NoteModuleNotDissolvedBecauseAttribute(DiagSubsystem::Netlist, 1105);
+DiagCode SrcAttributeNotString(DiagSubsystem::Netlist, 1106);
 
 DiagGroup unsynthesizable("unsynthesizable",
 		{IffUnsupported, GenericTimingUnsyn, BothEdgesUnsupported, ExpectingIfElseAload,
@@ -436,6 +437,9 @@ void setup_messages(slang::DiagnosticEngine &engine)
 
 	engine.setMessage(DualEdgeSetResetUnsupported, "asynchronous set/reset unsupported on dual edge clock registers");
 	engine.setSeverity(DualEdgeSetResetUnsupported, DiagnosticSeverity::Error);
+
+	engine.setMessage(SrcAttributeNotString, "attribute 'src' must be a string");
+	engine.setSeverity(SrcAttributeNotString, DiagnosticSeverity::Error);
 	// clang-format on
 }
 }; // namespace diag
