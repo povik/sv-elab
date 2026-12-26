@@ -683,6 +683,9 @@ void ProceduralContext::finalize_placeholders()
 			else
 				source.append(Trit::Sx);
 		}
+		const ast::Symbol *symbol = variable.get_symbol();
+		AttributeGuard guard(netlist);
+		guard.set_source(name_range(*symbol));
 		netlist.connect(target, source);
 	}
 	placeholders.clear();

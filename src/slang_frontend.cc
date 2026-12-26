@@ -1847,8 +1847,11 @@ public:
 			}
 		}
 
-		if (!direct_bits.empty())
+		if (!direct_bits.empty()) {
+			AttributeGuard guard(netlist);
+			transfer_attrs(netlist, symbol, guard);
 			netlist.add_continuous_driver(direct_bits, direct_rvalue);
+		}
 	}
 
 	void handle_ff_process(const ast::ProceduralBlockSymbol &symbol,
