@@ -94,13 +94,25 @@ template <typename T> std::string format_src(const slang::SourceManager *sm, con
 }
 
 #if __has_include("kernel/srcpool.h")
+static bool on_one_line(const slang::SourceManager *sm, slang::SourceRange sr)
+{
+	if (sr.start().buffer() != sr.end().buffer())
+		return false;
+	std::string_view text = sm->getSourceText(sr.start().buffer());
+	std::string_view range = text.substr(sr.start().offset(), sr.end().offset() - sr.start().offset());
+	return range.find_first_of("\r\n") == std::string_view::npos;
+}
+
 static Yosys::IdString src_location(Yosys::SrcPool &srcs, const slang::SourceManager *sm, slang::SourceRange sr)
 {
 	Yosys::IdString file = srcs.file(sm->getFileName(sr.start()));
+	int line = (int)sm->getLineNumber(sr.start());
+	int col = (int)sm->getColumnNumber(sr.start());
 	if (sr.start() == sr.end())
-		return srcs.location(file, (int)sm->getLineNumber(sr.start()), (int)sm->getColumnNumber(sr.start()));
-	return srcs.location(file, (int)sm->getLineNumber(sr.start()), (int)sm->getColumnNumber(sr.start()),
-			(int)sm->getLineNumber(sr.end()), (int)sm->getColumnNumber(sr.end()));
+		return srcs.location(file, line, col);
+	if (on_one_line(sm, sr))
+		return srcs.location(file, line, col, line, col + (int)(sr.end().offset() - sr.start().offset()));
+	return srcs.location(file, line, col, (int)sm->getLineNumber(sr.end()), (int)sm->getColumnNumber(sr.end()));
 }
 
 SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::SourceRange source_range)
