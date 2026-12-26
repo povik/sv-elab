@@ -73,6 +73,7 @@ set(ALL_TESTS
     various/mem_inference.ys
     various/meminit.ys
     various/meminit_partial.ys
+    various/mux_src.ys
     various/net_type_diag.ys
     various/pragmas.ys
     various/readmem.ys
