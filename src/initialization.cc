@@ -156,11 +156,11 @@ void finalize_variable_initialization(NetlistContext &netlist)
 			TritVector attr_value(Trit::Sx, signal.size());
 			for (uint64_t i = 0; i < signal.size(); i++) {
 				VariableBit vbit(variable, i);
-				bool register_driven = netlist.register_driven_variables.count(vbit);
-				bool driven = netlist.driven_variables.count(vbit);
+				bool register_driven = netlist.register_driven_variables.get(vbit);
+				bool driven = netlist.driven_variables.get(vbit);
 				// register_driven implies driven
 				assert_invariant(!register_driven || driven);
-				Trit state = netlist.initial_state.at(vbit, Trit::Sx);
+				Trit state = netlist.initial_state.get(vbit);
 				if (register_driven) {
 					attr_value.set(i, state);
 				} else {

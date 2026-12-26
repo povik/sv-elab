@@ -463,6 +463,7 @@ struct VariableBit
 
 	bool operator==(const VariableBit &other) const { return label() == other.label(); }
 	bool operator<(const VariableBit &other) const { return label() < other.label(); }
+	uint64_t number() const { return variable.base() + offset; }
 
 	std::string index_text() const;
 	std::string text() const;
@@ -490,14 +491,39 @@ template<> struct hashlib::hash_ops<VariableBit>
 	[[nodiscard]] static inline hashlib::Hasher hash(const VariableBit &bit)
 	{
 		hashlib::Hasher h;
-		h.force(bit.variable.base() + bit.offset);
+		h.force(bit.number());
 		return h;
 	}
 	[[nodiscard]] static inline hashlib::Hasher hash_into(const VariableBit &bit, hashlib::Hasher h)
 	{
-		h.eat(bit.variable.base() + bit.offset);
+		h.eat(bit.number());
 		return h;
 	}
+};
+
+template<typename T>
+class VariableBitArray
+{
+public:
+	explicit VariableBitArray(T fallback) : fallback(fallback) {}
+
+	T get(VariableBit bit) const
+	{
+		uint64_t number = bit.number();
+		return number < values.size() ? values[number] : fallback;
+	}
+
+	void set(VariableBit bit, T value)
+	{
+		uint64_t number = bit.number();
+		if (number >= values.size())
+			values.resize(number + 1, fallback);
+		values[number] = value;
+	}
+
+private:
+	std::vector<T> values;
+	T fallback;
 };
 
 // Creates the variables of a netlist, returning the same variable whenever asked
@@ -1363,17 +1389,17 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	// Cache per-symbol signal
 	hashlib::dict<const ast::Symbol*, ir::Value> wire_cache;
 
-	hashlib::pool<VariableBit> driven_variables;
+	VariableBitArray<bool> driven_variables{false};
 
 	// Driven by a register, including a latch
-	hashlib::pool<VariableBit> register_driven_variables;
+	VariableBitArray<bool> register_driven_variables{false};
 
 	// wor/wand support
 	hashlib::dict<VariableBit, ir::Value> special_net_drivers;
 	std::vector<const ast::NetSymbol *> special_net_symbols;
 
 	// Initial variable state
-	hashlib::dict<VariableBit, Trit> initial_state;
+	VariableBitArray<Trit> initial_state{Trit::Sx};
 
 
 	// Flag to disable elaboration; we set this when `scopes_remap` is
