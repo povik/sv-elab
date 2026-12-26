@@ -110,42 +110,12 @@ SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::
 	Yosys::SrcPool &srcs = src_pool(owner);
 	return srcs.add(src_location(srcs, sm, source_range));
 }
-
-SrcHandle make_src(NetlistContext &netlist, const std::vector<slang::SourceLocation> &locs)
-{
-	const slang::SourceManager *sm = netlist.compilation.getSourceManager();
-	Yosys::SrcPool &srcs = src_pool(netlist.backend->canvas);
-	std::vector<Yosys::IdString> members = {};
-	for (auto loc : locs)
-		if (sm->isFileLoc(loc))
-			members.push_back(src_location(srcs, sm, slang::SourceRange(loc, loc)));
-	return srcs.add(members);
-}
 #else
 SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::SourceRange source_range)
 {
 	return make_src(owner, format_src(sm, source_range));
 }
-
-SrcHandle make_src(NetlistContext &netlist, const std::vector<slang::SourceLocation> &locs)
-{
-	std::string joined;
-	for (auto loc : locs) {
-		auto src = format_src(netlist.compilation.getSourceManager(), slang::SourceRange(loc, loc));
-		if (src.empty())
-			continue;
-		if (!joined.empty())
-			joined += '|';
-		joined += src;
-	}
-	return make_src(netlist.backend->canvas, joined);
-}
 #endif
-
-SrcHandle make_src(NetlistContext &netlist, slang::SourceRange source_range)
-{
-	return make_src(netlist.backend->canvas, netlist.compilation.getSourceManager(), source_range);
-}
 
 static std::string rtlil_id(const std::string_view &view)
 {
