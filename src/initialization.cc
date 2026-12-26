@@ -114,13 +114,13 @@ void evaluate_decl_initializers(NetlistContext &netlist)
 		}
 
 		if (initializer) {
-			context.do_simple_assign(symbol.location, context.eval.variable(symbol),
+			context.do_simple_assign(name_range(symbol), context.eval.variable(symbol),
 					context.eval(*initializer), true);
 		} else if (!symbol.getType().isFourState()) {
 			if (auto converted = netlist.convert_const(
 						symbol.getType().getDefaultValue(), variable->location)) {
 				context.do_simple_assign(
-						symbol.location, context.eval.variable(symbol), *converted, true);
+						name_range(symbol), context.eval.variable(symbol), *converted, true);
 			}
 		}
 	});

@@ -194,8 +194,6 @@ public:
 				arg_in.push_back(ir::Value());
 		}
 
-		slang::SourceLocation loc = call.sourceRange.start();
-
 		{
 			EnterAutomaticScopeGuard scope_guard(eval, subroutine);
 
@@ -211,11 +209,13 @@ public:
 			for (int i = 0; i < (int)arg_symbols.size(); i++) {
 				auto dir = arg_symbols[i]->direction;
 				if (dir == ast::ArgumentDirection::In || dir == ast::ArgumentDirection::InOut)
-					context.do_simple_assign(loc, eval.variable(*arg_symbols[i]), arg_in[i], true);
+					context.do_simple_assign(
+							call.sourceRange, eval.variable(*arg_symbols[i]), arg_in[i], true);
 			}
 
 			{
-				CFGJoinStaging return_node(context, context.state.predicate);
+				CFGJoinStaging return_node(
+						context, context.state, subroutine->getBody().sourceRange);
 				{
 					RegisterEscapeConstructGuard escape_guard(
 							context, EscapeConstructKind::FunctionBody, subroutine, return_node);
@@ -287,22 +287,23 @@ public:
 		ir::Net condition = netlist.ReduceBool(eval(*cond.conditions[0].expr));
 		if (context.timing.kind == ProcessTiming::Initial && condition == Trit::Sx)
 			condition = Trit::S0;
-		CFGPathPredicate::Ptr base_predicate = context.state.predicate;
+		MuxCFGJoinStaging join(context, context.state, cond.sourceRange, condition);
 		ProceduralState true_state = context.state.branch(condition);
 		ProceduralState false_state = context.take_state();
-		MuxCFGJoinStaging join(context, base_predicate, condition);
 
-		auto branch = [&](ProceduralState branch_state, const ast::Statement *stmt) {
+		auto branch = [&](ProceduralState branch_state, const ast::Statement *stmt,
+							  slang::SourceRange branch_source) {
 			if (branch_state.known_unreachable())
 				return;
 			context.state = std::move(branch_state);
 			if (stmt)
 				stmt->visit(*this);
-			join.add_inedge(context.take_state());
+			join.add_inedge(context.take_state(), branch_source);
 		};
 
-		branch(std::move(false_state), cond.ifFalse);
-		branch(std::move(true_state), &cond.ifTrue);
+		branch(std::move(false_state), cond.ifFalse,
+				cond.ifFalse ? statement_range(*cond.ifFalse) : cond.sourceRange);
+		branch(std::move(true_state), &cond.ifTrue, statement_range(cond.ifTrue));
 	}
 
 	void handle(const ast::CaseStatement &stmt)
@@ -403,16 +404,17 @@ public:
 							 stmt.check == ast::UniquePriorityCheck::Unique0 ||
 							 has_attr("parallel_case");
 
-		ProceduralState remaining_state = std::move(context.state);
-		CFGPathPredicate::Ptr base_predicate = remaining_state.predicate;
 		std::unique_ptr<CFGJoinStaging> join;
 		if (!inside_case && detect_bmux_criteria(dispatch, branch_compares)) {
-			join = std::make_unique<BmuxCFGJoinStaging>(context, base_predicate, dispatch);
+			join = std::make_unique<BmuxCFGJoinStaging>(
+					context, context.state, stmt.sourceRange, dispatch);
 		} else if (parallel_case) {
-			join = std::make_unique<ParallelCFGJoinStaging>(context, base_predicate);
+			join = std::make_unique<ParallelCFGJoinStaging>(
+					context, context.state, stmt.sourceRange);
 		} else {
-			join = std::make_unique<CFGJoinStaging>(context, base_predicate);
+			join = std::make_unique<CFGJoinStaging>(context, context.state, stmt.sourceRange);
 		}
+		ProceduralState remaining_state = std::move(context.state);
 
 		size_t branch_count = 0;
 		auto branch = [&](ir::Net cond_net, const ast::Statement *body,
@@ -428,7 +430,7 @@ public:
 				branch_count++;
 				join->add_inedge(std::move(edge_state), compares,
 						/* select for ParallelCFGJoinStaging, if in use */
-						is_default ? std::optional<ir::Net>{} : cond_net);
+						is_default ? std::optional<ir::Net>{} : cond_net, statement_range(*body));
 			}
 		};
 
@@ -443,14 +445,14 @@ public:
 			// fallthrough arm. Even when it is full case, add a fallthrough
 			// arm when all of its arms were statically determined as
 			// unreachable to contain undefined behavior.
-			join->add_inedge(std::move(remaining_state), {}, std::nullopt);
+			join->add_inedge(std::move(remaining_state), {}, std::nullopt, stmt.sourceRange);
 		}
 	}
 
 	void handle_loop(
 			const ast::Statement &stmt, const ast::Statement &body, const ast::Expression *cond)
 	{
-		CFGJoinStaging loop_exit(context, context.state.predicate);
+		CFGJoinStaging loop_exit(context, context.state, stmt.sourceRange);
 		{
 			RegisterEscapeConstructGuard guard1(
 					context, EscapeConstructKind::Loop, &stmt, loop_exit);
@@ -468,7 +470,7 @@ public:
 					break;
 
 				{
-					CFGJoinStaging continue_node(context, body_state.predicate);
+					CFGJoinStaging continue_node(context, body_state, stmt.sourceRange);
 					{
 						RegisterEscapeConstructGuard guard2(
 								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
@@ -501,7 +503,7 @@ public:
 			return;
 		}
 
-		CFGJoinStaging loop_exit(context, context.state.predicate);
+		CFGJoinStaging loop_exit(context, context.state, stmt.sourceRange);
 		{
 			RegisterEscapeConstructGuard guard1(
 					context, EscapeConstructKind::Loop, &stmt, loop_exit);
@@ -519,7 +521,7 @@ public:
 					break;
 
 				{
-					CFGJoinStaging continue_node(context, body_state.predicate);
+					CFGJoinStaging continue_node(context, body_state, stmt.sourceRange);
 					{
 						RegisterEscapeConstructGuard guard2(
 								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
@@ -547,8 +549,8 @@ public:
 	void handle(const ast::ForeachLoopStatement &stmt)
 	{
 		auto set_iterator_value = [this, &stmt](const ast::VariableSymbol &target, int32_t value) {
-			context.do_simple_assign(stmt.sourceRange.start(), eval.variable(target),
-					TritVector::from_int32(value), true);
+			context.do_simple_assign(
+					stmt.sourceRange, eval.variable(target), TritVector::from_int32(value), true);
 		};
 
 		std::vector<std::optional<int32_t>> loopVarStack(stmt.loopDims.size(), std::nullopt);
@@ -563,7 +565,7 @@ public:
 		std::vector<slang::ast::ForeachLoopStatement::LoopDim> reversedDims(
 				stmt.loopDims.rbegin(), stmt.loopDims.rend());
 
-		CFGJoinStaging loop_exit(context, context.state.predicate);
+		CFGJoinStaging loop_exit(context, context.state, stmt.sourceRange);
 		{
 			RegisterEscapeConstructGuard guard1(
 					context, EscapeConstructKind::Loop, &stmt, loop_exit);
@@ -573,7 +575,7 @@ public:
 					break;
 
 				{
-					CFGJoinStaging continue_node(context, context.state.predicate);
+					CFGJoinStaging continue_node(context, context.state, stmt.sourceRange);
 					{
 						RegisterEscapeConstructGuard guard2(
 								context, EscapeConstructKind::LoopBody, &stmt, continue_node);
@@ -672,7 +674,7 @@ public:
 				initval = ir::Net(Trit::Sx).repeat(target.bitwidth());
 			}
 		}
-		context.do_simple_assign(symbol.location, target, initval, true);
+		context.do_simple_assign(name_range(symbol), target, initval, true);
 	}
 
 	void handle(const ast::VariableSymbol &symbol)
@@ -701,8 +703,8 @@ public:
 		if (stmt.expr) {
 			ast_invariant(stmt, subroutine->subroutineKind == ast::SubroutineKind::Function);
 			assert_invariant(subroutine->returnValVar);
-			context.do_simple_assign(stmt.sourceRange.start(),
-					eval.variable(*subroutine->returnValVar), eval(*stmt.expr), true);
+			context.do_simple_assign(stmt.sourceRange, eval.variable(*subroutine->returnValVar),
+					eval(*stmt.expr), true);
 		}
 
 		context.signal_escape(stmt.sourceRange.start(), EscapeConstructKind::FunctionBody);

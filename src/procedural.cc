@@ -144,7 +144,8 @@ CFGPathPredicate::Ptr CFGPathPredicate::unreachable()
 
 ProceduralState::ProceduralState(NetlistContext &netlist)
 	: netlist(netlist), predicate(CFGPathPredicate::root()), visible_assignments(netlist.variables),
-	  secondary_assignments(netlist.variables), def_assigned(netlist.variables)
+	  secondary_assignments(netlist.variables), def_assigned(netlist.variables),
+	  sources(netlist.variables)
 {}
 
 ProceduralState ProceduralState::clone() const
@@ -154,6 +155,7 @@ ProceduralState ProceduralState::clone() const
 	ret.visible_assignments = visible_assignments;
 	ret.secondary_assignments = secondary_assignments;
 	ret.def_assigned = def_assigned;
+	ret.sources = sources;
 	return ret;
 }
 
@@ -254,9 +256,10 @@ static void crop_masked_bits(Trit dropped, VariableBits &lvalue, ir::Value &rval
 	mask = std::move(kept_mask);
 }
 
-void ProceduralContext::update_variable_state(slang::SourceLocation loc, VariableBits lvalue,
+void ProceduralContext::update_variable_state(slang::SourceRange range, VariableBits lvalue,
 		ir::Value unmasked_rvalue, ir::Value mask, bool blocking)
 {
+	slang::SourceLocation loc = range.start();
 	assert_invariant(lvalue.bitwidth() == (uint64_t)unmasked_rvalue.size());
 	assert_invariant(lvalue.bitwidth() == (uint64_t)mask.size());
 
@@ -343,6 +346,7 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 
 	record_assignment(lvalue, mask, state.enable());
 	record_secondary_assignment(lvalue, unmasked_rvalue, mask);
+	record_source(lvalue, range);
 
 	if (mask.is_fully_ones()) {
 		// shortcut path to support initialization of automatic variables
@@ -358,9 +362,9 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 }
 
 void ProceduralContext::do_simple_assign(
-		slang::SourceLocation loc, VariableBits lvalue, ir::Value rvalue, bool blocking)
+		slang::SourceRange range, VariableBits lvalue, ir::Value rvalue, bool blocking)
 {
-	update_variable_state(loc, lvalue, rvalue, ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
+	update_variable_state(range, lvalue, rvalue, ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
 }
 
 ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
@@ -427,7 +431,7 @@ void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
 {
 	if (lvalue.is_static()) {
 		context.update_variable_state(
-				assign.sourceRange.start(), lvalue.evaluate_vbits(), rvalue, mask, blocking);
+				assign.sourceRange, lvalue.evaluate_vbits(), rvalue, mask, blocking);
 		return;
 	}
 
@@ -513,7 +517,7 @@ void ProceduralContext::assign_rvalue(
 		auto &stream_lexpr = raw_lexpr->as<ast::StreamingConcatenationExpression>();
 		VariableBits lvalue = eval.streaming_lhs(stream_lexpr);
 		ast_invariant(assign, (uint64_t)rvalue.size() >= lvalue.bitwidth());
-		do_simple_assign(assign.sourceRange.start(), lvalue,
+		do_simple_assign(assign.sourceRange, lvalue,
 				rvalue.extract_end(rvalue.size() - lvalue.bitwidth()), blocking);
 		return;
 	} else if (raw_lexpr->kind == ast::ExpressionKind::SimpleAssignmentPattern) {
@@ -641,6 +645,15 @@ void ProceduralContext::record_secondary_assignment(
 		state.secondary_assignments.set(masked_bits[i], std::as_const(merged)[i]);
 }
 
+void ProceduralContext::record_source(const VariableBits &lvalue, slang::SourceRange range)
+{
+	if (state.known_unreachable())
+		return;
+
+	for (uint64_t i = 0; i < lvalue.bitwidth(); i++)
+		state.sources.set(lvalue[i], range);
+}
+
 void ProceduralContext::materialize_placeholders(const VariableBits &bits)
 {
 	// At a value merge point, unassigned static background bits must be
@@ -759,8 +772,10 @@ void UnrollLimitTracking::exit_call()
 		call_error_issued = false;
 }
 
-CFGJoinStaging::CFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate)
-	: context(context), base_predicate(std::move(base_predicate)), escape_tripwire(context)
+CFGJoinStaging::CFGJoinStaging(
+		ProceduralContext &context, const ProceduralState &base, slang::SourceRange source)
+	: context(context), base_predicate(base.predicate), base_sources(base.sources), source(source),
+	  escape_tripwire(context)
 {}
 
 CFGJoinStaging::~CFGJoinStaging()
@@ -769,11 +784,67 @@ CFGJoinStaging::~CFGJoinStaging()
 		finalize();
 }
 
-void CFGJoinStaging::add_inedge(ProceduralState state)
+void CFGJoinStaging::add_inedge(ProceduralState state, slang::SourceRange branch_source)
 {
 	if (state.known_unreachable())
 		return;
 	inedges.push_back(std::move(state));
+	inedge_sources.push_back(branch_source.start().valid() ? branch_source : source);
+}
+
+static bool source_order(const slang::SourceRange &a, const slang::SourceRange &b)
+{
+	if (a.start() != b.start())
+		return a.start() < b.start();
+	return a.end() < b.end();
+}
+
+void CFGJoinStaging::collect_sources(
+		const VariableBit &bit, std::vector<slang::SourceRange> &sources) const
+{
+	sources.clear();
+	const slang::SourceRange *before = base_sources.find(bit);
+	for (size_t i = 0; i < inedges.size(); i++) {
+		const slang::SourceRange *assigned = inedges[i].sources.find(bit);
+		if (assigned && (!before || !(*assigned == *before)))
+			sources.push_back(*assigned);
+		else
+			sources.push_back(inedge_sources[i]);
+	}
+	std::sort(sources.begin(), sources.end(), source_order);
+	sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+}
+
+struct CFGJoinStaging::SourceRun
+{
+	VariableBits bits;
+	std::vector<slang::SourceRange> sources;
+};
+
+std::vector<CFGJoinStaging::SourceRun> CFGJoinStaging::source_runs(
+		const std::vector<VariableBit> &bits) const
+{
+	std::vector<SourceRun> runs;
+	std::vector<slang::SourceRange> sources;
+	for (auto &bit : bits) {
+		collect_sources(bit, sources);
+		if (runs.empty() || runs.back().sources != sources)
+			runs.push_back({{}, sources});
+		runs.back().bits.append(bit);
+	}
+	return runs;
+}
+
+VariableBitMap<slang::SourceRange> CFGJoinStaging::merged_sources() const
+{
+	std::vector<const VariableBitMap<slang::SourceRange> *> maps;
+	for (auto &edge : inedges)
+		maps.push_back(&edge.sources);
+
+	VariableBitMap<slang::SourceRange> merged = inedges[0].sources;
+	for (auto bit : VariableBitMap<slang::SourceRange>::differences(maps))
+		merged.set(bit, source);
+	return merged;
 }
 
 void CFGJoinStaging::finalize()
@@ -798,6 +869,8 @@ void CFGJoinStaging::finalize()
 	}
 
 	assert_invariant(base_predicate != nullptr);
+	AttributeGuard guard(netlist);
+	guard.set_source(source);
 
 	// TODO: cache storage could later be moved onto CFGPathPredicate itself
 	// in a scratch field.
@@ -857,7 +930,7 @@ void CFGJoinStaging::finalize()
 
 		result.*map = inedges[0].*map;
 
-		VariableBits muxed;
+		std::vector<VariableBit> muxed;
 		for (auto bit : VariableBitMap<ir::Net>::differences(maps)) {
 			ir::Net value = edge_value(inedges[0], bit);
 			bool same = true;
@@ -870,22 +943,26 @@ void CFGJoinStaging::finalize()
 			if (same)
 				(result.*map).set(bit, value);
 			else
-				muxed.append(bit);
+				muxed.push_back(bit);
 		}
 
-		for (auto chunk : muxed.chunks()) {
-			std::vector<ir::Value> values;
-			for (auto &edge : inedges) {
-				ir::Value word;
+		for (auto &run : source_runs(muxed)) {
+			AttributeGuard run_guard(netlist);
+			run_guard.set_sources(run.sources);
+			for (auto chunk : run.bits.chunks()) {
+				std::vector<ir::Value> values;
+				for (auto &edge : inedges) {
+					ir::Value word;
+					for (uint64_t i = 0; i < chunk.bitwidth(); i++)
+						word.append(edge_value(edge, chunk[i]));
+					values.push_back(std::move(word));
+				}
+
+				ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
+
 				for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-					word.append(edge_value(edge, chunk[i]));
-				values.push_back(std::move(word));
+					(result.*map).set(chunk[i], merged[i]);
 			}
-
-			ir::Value merged = mux_chunk(netlist, chunk, values, path_selects);
-
-			for (uint64_t i = 0; i < chunk.bitwidth(); i++)
-				(result.*map).set(chunk[i], merged[i]);
 		}
 	};
 
@@ -912,6 +989,8 @@ void CFGJoinStaging::finalize()
 	for (auto bit : VariableBitSet::differences(def_sets))
 		result.def_assigned.erase(bit);
 
+	result.sources = merged_sources();
+
 	context.state = std::move(result);
 }
 
@@ -934,12 +1013,13 @@ ParallelCFGJoinStaging::~ParallelCFGJoinStaging()
 }
 
 void ParallelCFGJoinStaging::add_inedge(ProceduralState state,
-		[[maybe_unused]] const std::vector<ValuePattern> &compares, std::optional<ir::Net> select)
+		[[maybe_unused]] const std::vector<ValuePattern> &compares, std::optional<ir::Net> select,
+		slang::SourceRange branch_source)
 {
 	if (state.known_unreachable())
 		return;
 	inedge_selects.push_back(select);
-	CFGJoinStaging::add_inedge(std::move(state));
+	CFGJoinStaging::add_inedge(std::move(state), branch_source);
 }
 
 ir::Value ParallelCFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
@@ -968,9 +1048,9 @@ ir::Value ParallelCFGJoinStaging::mux_chunk(NetlistContext &netlist, const Varia
 	return netlist.Pmux(default_word, words, selects);
 }
 
-MuxCFGJoinStaging::MuxCFGJoinStaging(
-		ProceduralContext &context, CFGPathPredicate::Ptr base_predicate, ir::Net condition)
-	: CFGJoinStaging(context, std::move(base_predicate)), condition(condition)
+MuxCFGJoinStaging::MuxCFGJoinStaging(ProceduralContext &context, const ProceduralState &base,
+		slang::SourceRange source, ir::Net condition)
+	: CFGJoinStaging(context, base, source), condition(condition)
 {}
 
 MuxCFGJoinStaging::~MuxCFGJoinStaging()
@@ -986,9 +1066,9 @@ ir::Value MuxCFGJoinStaging::mux_chunk(NetlistContext &netlist,
 	return netlist.Mux(values[0], values[1], condition);
 }
 
-BmuxCFGJoinStaging::BmuxCFGJoinStaging(
-		ProceduralContext &context, CFGPathPredicate::Ptr base_predicate, ir::Value dispatch)
-	: CFGJoinStaging(context, std::move(base_predicate)), dispatch(std::move(dispatch))
+BmuxCFGJoinStaging::BmuxCFGJoinStaging(ProceduralContext &context, const ProceduralState &base,
+		slang::SourceRange source, ir::Value dispatch)
+	: CFGJoinStaging(context, base, source), dispatch(std::move(dispatch))
 {}
 
 BmuxCFGJoinStaging::~BmuxCFGJoinStaging()
@@ -997,12 +1077,13 @@ BmuxCFGJoinStaging::~BmuxCFGJoinStaging()
 }
 
 void BmuxCFGJoinStaging::add_inedge(ProceduralState state,
-		const std::vector<ValuePattern> &compares, [[maybe_unused]] std::optional<ir::Net> select)
+		const std::vector<ValuePattern> &compares, [[maybe_unused]] std::optional<ir::Net> select,
+		slang::SourceRange branch_source)
 {
 	if (state.known_unreachable())
 		return;
 	inedge_compares.push_back(compares);
-	CFGJoinStaging::add_inedge(std::move(state));
+	CFGJoinStaging::add_inedge(std::move(state), branch_source);
 }
 
 ir::Value BmuxCFGJoinStaging::mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,

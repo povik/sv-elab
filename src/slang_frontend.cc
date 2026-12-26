@@ -432,6 +432,18 @@ ir::Value inside_comparison(EvalContext &eval, ir::Value left,
 	}
 }
 
+slang::SourceRange statement_range(const ast::Statement &statement)
+{
+	if (statement.syntax)
+		return statement.syntax->sourceRange();
+	return statement.sourceRange;
+}
+
+slang::SourceRange name_range(const ast::Symbol &symbol)
+{
+	return {symbol.location, symbol.location + symbol.name.size()};
+}
+
 bool NetlistContext::is_inferred_memory(const ast::Symbol &symbol)
 {
 	return detected_memories.count(&symbol);
@@ -1048,7 +1060,7 @@ void handle_readmem(ProceduralContext &context, const ast::CallExpression &call)
 		uint32_t base = target_range.isDescending() ? hdl_base - target_range.right
 													: target_range.right - hdl_base;
 
-		context.do_simple_assign(call.sourceRange.start(),
+		context.do_simple_assign(call.sourceRange,
 				target.extract(((uint64_t)base) * word_size, const_.size()),
 				needs_reversal ? reverse_data(const_, word_size) : const_,
 				/* blocking= */ true);
@@ -1339,7 +1351,7 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 						ast::BinaryOperator::Add, left, {Trit::S0, Trit::S1},
 						unop.operand().type->isSigned(), unop.operand().type->isSigned(),
 						left.size());
-				procedural->do_simple_assign(expr.sourceRange.start(),
+				procedural->do_simple_assign(expr.sourceRange,
 											 lhs(unop.operand()), add1, true);
 				ret = (unop.op == UnOp::Preincrement) ? add1 : left;
 				break;
@@ -1351,7 +1363,7 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 						ast::BinaryOperator::Subtract, left, {Trit::S0, Trit::S1},
 						unop.operand().type->isSigned(), unop.operand().type->isSigned(),
 						left.size());
-				procedural->do_simple_assign(expr.sourceRange.start(),
+				procedural->do_simple_assign(expr.sourceRange,
 											 lhs(unop.operand()), sub1, true);
 				ret = (unop.op == UnOp::Predecrement) ? sub1 : left;
 				break;

@@ -584,6 +584,7 @@ struct ProceduralState {
 	VariableBitMap<ir::Net> secondary_assignments;
 	// Static bits which have been assigned on every path leading here
 	VariableBitSet def_assigned;
+	VariableBitMap<slang::SourceRange> sources;
 
 	explicit ProceduralState(NetlistContext &netlist);
 	ProceduralState(const ProceduralState &) = delete;
@@ -596,6 +597,7 @@ struct ProceduralState {
 		visible_assignments = std::move(other.visible_assignments);
 		secondary_assignments = std::move(other.secondary_assignments);
 		def_assigned = std::move(other.def_assigned);
+		sources = std::move(other.sources);
 		return *this;
 	}
 
@@ -772,8 +774,8 @@ public:
 	// For $check, $print cells
 	void set_effects_trigger(RTLIL::Cell *cell);
 #endif
-	void update_variable_state(slang::SourceLocation loc, VariableBits lvalue, ir::Value unmasked_rvalue, ir::Value mask, bool blocking);
-	void do_simple_assign(slang::SourceLocation loc, VariableBits lvalue, ir::Value rvalue, bool blocking);
+	void update_variable_state(slang::SourceRange range, VariableBits lvalue, ir::Value unmasked_rvalue, ir::Value mask, bool blocking);
+	void do_simple_assign(slang::SourceRange range, VariableBits lvalue, ir::Value rvalue, bool blocking);
 	ir::Value substitute_rvalue(VariableBits bits);
 	void assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue);
 	void assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue, bool blocking);
@@ -838,6 +840,7 @@ public:
 	void record_assignment(const VariableBits &lvalue, const ir::Value &mask, ir::Net enabled);
 	void record_secondary_assignment(
 			const VariableBits &lvalue, const ir::Value &unmasked_rvalue, const ir::Value &mask);
+	void record_source(const VariableBits &lvalue, slang::SourceRange range);
 	void materialize_placeholders(const VariableBits &bits);
 	void finalize_placeholders();
 
@@ -919,15 +922,17 @@ struct ValuePattern
 // destroyed.
 class CFGJoinStaging {
 public:
-	CFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate);
+	CFGJoinStaging(ProceduralContext &context, const ProceduralState &base,
+			slang::SourceRange source);
 	virtual ~CFGJoinStaging();
 
-	void add_inedge(ProceduralState state);
+	void add_inedge(ProceduralState state, slang::SourceRange branch_source = {});
 	virtual void add_inedge(ProceduralState state,
 			[[maybe_unused]] const std::vector<ValuePattern> &compares,
-			[[maybe_unused]] std::optional<ir::Net> select = std::nullopt)
+			[[maybe_unused]] std::optional<ir::Net> select = std::nullopt,
+			slang::SourceRange branch_source = {})
 	{
-		add_inedge(std::move(state));
+		add_inedge(std::move(state), branch_source);
 	}
 
 
@@ -937,13 +942,23 @@ public:
 protected:
 	ProceduralContext &context;
 	CFGPathPredicate::Ptr base_predicate;
+	VariableBitMap<slang::SourceRange> base_sources;
+	slang::SourceRange source;
 	std::vector<ProceduralState> inedges;
+	std::vector<slang::SourceRange> inedge_sources;
 	bool finalized = false;
 	EscapeTripwire escape_tripwire;
 
 	virtual ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
 			const std::vector<ir::Value> &values, const std::vector<ir::Net> &path_selects);
 	void finalize();
+
+private:
+	struct SourceRun;
+
+	void collect_sources(const VariableBit &bit, std::vector<slang::SourceRange> &sources) const;
+	std::vector<SourceRun> source_runs(const std::vector<VariableBit> &bits) const;
+	VariableBitMap<slang::SourceRange> merged_sources() const;
 };
 
 // Join for parallel case arms: each inedge optionally supplies a select signal
@@ -955,7 +970,8 @@ public:
 
 	using CFGJoinStaging::add_inedge;
 	void add_inedge(ProceduralState state, const std::vector<ValuePattern> &compares,
-			std::optional<ir::Net> select = std::nullopt) override;
+			std::optional<ir::Net> select = std::nullopt,
+			slang::SourceRange branch_source = {}) override;
 
 protected:
 	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
@@ -969,8 +985,8 @@ private:
 // Join for emitting a two-way Mux from if/else
 class MuxCFGJoinStaging : public CFGJoinStaging {
 public:
-	MuxCFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate,
-			ir::Net condition);
+	MuxCFGJoinStaging(ProceduralContext &context, const ProceduralState &base,
+			slang::SourceRange source, ir::Net condition);
 	~MuxCFGJoinStaging() override;
 
 protected:
@@ -985,13 +1001,14 @@ private:
 // Join for dense constant-pattern case statements, emits via Bmux
 class BmuxCFGJoinStaging : public CFGJoinStaging {
 public:
-	BmuxCFGJoinStaging(ProceduralContext &context, CFGPathPredicate::Ptr base_predicate,
-			ir::Value dispatch);
+	BmuxCFGJoinStaging(ProceduralContext &context, const ProceduralState &base,
+			slang::SourceRange source, ir::Value dispatch);
 	~BmuxCFGJoinStaging() override;
 
 	using CFGJoinStaging::add_inedge;
 	void add_inedge(ProceduralState state, const std::vector<ValuePattern> &compares,
-			std::optional<ir::Net> select = std::nullopt) override;
+			std::optional<ir::Net> select = std::nullopt,
+			slang::SourceRange branch_source = {}) override;
 
 protected:
 	ir::Value mux_chunk(NetlistContext &netlist, const VariableChunk &chunk,
@@ -1404,10 +1421,13 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 // slang_frontend.cc
 ir::Net matches_pattern(NetlistContext &builder, const ValuePattern &pattern, ir::Value &value);
 ir::Value inside_comparison(EvalContext &eval, ir::Value left, const ast::Expression &expr);
+slang::SourceRange statement_range(const ast::Statement &statement);
+slang::SourceRange name_range(const ast::Symbol &symbol);
 extern std::string hierpath_relative_to(const ast::Scope *relative_to, const ast::Scope *scope);
 std::string format_src(const slang::SourceManager *sm, slang::SourceRange source_range);
 #ifndef SLANG_NO_YOSYS
 SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::SourceRange source_range);
+SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, std::span<const slang::SourceRange> source_ranges);
 void transfer_attrs(NetlistContext &netlist, const ast::Symbol &from, RTLIL::AttrObject *to);
 void transfer_attrs(NetlistContext &netlist, const ast::Statement &from, RTLIL::AttrObject *to);
 void transfer_attrs(NetlistContext &netlist, const ast::Expression &from, RTLIL::AttrObject *to);

@@ -110,10 +110,36 @@ SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::
 	Yosys::SrcPool &srcs = src_pool(owner);
 	return srcs.add(src_location(srcs, sm, source_range));
 }
+
+SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm,
+		std::span<const slang::SourceRange> source_ranges)
+{
+	Yosys::SrcPool &srcs = src_pool(owner);
+	std::vector<Yosys::IdString> members = {};
+	for (auto source_range : source_ranges)
+		if (sm->isFileLoc(source_range.start()) && sm->isFileLoc(source_range.end()))
+			members.push_back(src_location(srcs, sm, source_range));
+	return srcs.add(members);
+}
 #else
 SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm, slang::SourceRange source_range)
 {
 	return make_src(owner, format_src(sm, source_range));
+}
+
+SrcHandle make_src(RTLIL::Module *owner, const slang::SourceManager *sm,
+		std::span<const slang::SourceRange> source_ranges)
+{
+	std::string joined;
+	for (auto source_range : source_ranges) {
+		std::string src = format_src(sm, source_range);
+		if (src.empty())
+			continue;
+		if (!joined.empty())
+			joined += '|';
+		joined += src;
+	}
+	return make_src(owner, joined);
 }
 #endif
 
