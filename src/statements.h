@@ -8,6 +8,7 @@
 
 #include "diag.h"
 #include "slang/numeric/SVInt.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -72,6 +73,12 @@ static bool detect_bmux_criteria(
 
 	return width <= 24 &&
 		   (no_of_covered_cases > (1 << 24) || ((no_of_covered_cases * 4) >> width) >= 1);
+}
+
+static slang::SourceRange item_compare_range(const ast::CaseStatement::ItemGroup &item)
+{
+	return {item.expressions.front()->sourceRange.start(),
+			item.expressions.back()->sourceRange.end()};
 }
 
 static const ast::Statement *unwrap_statement(const ast::Statement *statement)
@@ -284,7 +291,10 @@ public:
 		require(cond, cond.conditions.size() == 1);
 		require(cond, cond.conditions[0].pattern == NULL);
 
-		ir::Net condition = netlist.ReduceBool(eval(*cond.conditions[0].expr));
+		AttributeGuard guard(netlist);
+		guard.set_source(cond.sourceRange);
+
+		ir::Net condition = reduce_condition(*cond.conditions[0].expr);
 		if (context.timing.kind == ProcessTiming::Initial && condition == Trit::Sx)
 			condition = Trit::S0;
 		MuxCFGJoinStaging join(context, context.state, cond.sourceRange, condition);
@@ -306,9 +316,58 @@ public:
 		branch(std::move(true_state), &cond.ifTrue, statement_range(cond.ifTrue));
 	}
 
+	ir::Net reduce_condition(const ast::Expression &expr)
+	{
+		ir::Value value = eval(expr);
+		AttributeGuard guard(netlist);
+		guard.set_source(expr.sourceRange);
+		return netlist.ReduceBool(value);
+	}
+
+	ir::Net match_case_item(ir::Value &dispatch, const std::vector<ValuePattern> &patterns,
+			slang::SourceRange signal_range, slang::SourceRange compare_range)
+	{
+		std::vector<ir::Value> matches;
+		{
+			AttributeGuard guard(netlist);
+			guard.set_sources(std::array{signal_range, compare_range});
+			for (auto &pat : patterns)
+				matches.push_back(matches_pattern(netlist, pat, dispatch));
+		}
+		return any_match(matches, compare_range);
+	}
+
+	ir::Net match_inside_item(ir::Value &dispatch, const ast::CaseStatement::ItemGroup &item,
+			slang::SourceRange signal_range, slang::SourceRange compare_range)
+	{
+		std::vector<ir::Value> matches;
+		{
+			AttributeGuard guard(netlist);
+			guard.set_sources(std::array{signal_range, compare_range});
+			for (auto expr : item.expressions) {
+				assert_invariant(expr);
+				matches.push_back(inside_comparison(eval, dispatch, *expr));
+			}
+		}
+		return any_match(matches, compare_range);
+	}
+
+	ir::Net any_match(const std::vector<ir::Value> &matches, slang::SourceRange compare_range)
+	{
+		AttributeGuard guard(netlist);
+		guard.set_source(compare_range);
+		ir::Net ret = Trit::S0;
+		for (auto &match : matches)
+			ret = netlist.LogicOr(ret, match);
+		return ret;
+	}
+
 	void handle(const ast::CaseStatement &stmt)
 	{
 		using Condition = ast::CaseStatementCondition;
+
+		AttributeGuard guard(netlist);
+		guard.set_source(stmt.sourceRange);
 
 		bool match_x = false, match_z = false;
 		switch (stmt.condition) {
@@ -364,11 +423,8 @@ public:
 			// fallthrough is still emitted when needed.
 			require(stmt, stmt.expr.type->isIntegral());
 			for (auto &item : stmt.items) {
-				ir::Net cond = Trit::S0;
-				for (auto expr : item.expressions) {
-					assert_invariant(expr);
-					cond = netlist.LogicOr(cond, inside_comparison(eval, dispatch, *expr));
-				}
+				ir::Net cond = match_inside_item(
+						dispatch, item, stmt.expr.sourceRange, item_compare_range(item));
 				branches.push_back({cond, item.stmt});
 				branch_compares.emplace_back();
 			}
@@ -377,15 +433,14 @@ public:
 				auto compares = prepare_compares(item);
 				std::vector<ValuePattern> surviving;
 				surviving.reserve(compares.size());
-				ir::Net cond = Trit::S0;
 				for (auto &pat : compares) {
-					if (!pattern_pool.take(pat))
-						continue;
-					cond = netlist.LogicOr(cond, matches_pattern(netlist, pat, dispatch));
-					surviving.push_back(std::move(pat));
+					if (pattern_pool.take(pat))
+						surviving.push_back(std::move(pat));
 				}
 				if (surviving.empty())
 					continue;
+				ir::Net cond = match_case_item(
+						dispatch, surviving, stmt.expr.sourceRange, item_compare_range(item));
 				branches.push_back({cond, item.stmt});
 				branch_compares.push_back(std::move(surviving));
 			}
@@ -452,6 +507,9 @@ public:
 	void handle_loop(
 			const ast::Statement &stmt, const ast::Statement &body, const ast::Expression *cond)
 	{
+		AttributeGuard guard(netlist);
+		guard.set_source(stmt.sourceRange);
+
 		CFGJoinStaging loop_exit(context, context.state, stmt.sourceRange);
 		{
 			RegisterEscapeConstructGuard guard1(
@@ -461,7 +519,7 @@ public:
 				if (!active())
 					break;
 
-				ir::Net cv = cond ? netlist.ReduceBool(eval(*cond)) : ir::Net(Trit::S1);
+				ir::Net cv = cond ? reduce_condition(*cond) : ir::Net(Trit::S1);
 
 				ProceduralState body_state = context.state.branch(cv);
 				loop_exit.add_inedge(context.take_state());
@@ -503,6 +561,9 @@ public:
 			return;
 		}
 
+		AttributeGuard guard(netlist);
+		guard.set_source(stmt.sourceRange);
+
 		CFGJoinStaging loop_exit(context, context.state, stmt.sourceRange);
 		{
 			RegisterEscapeConstructGuard guard1(
@@ -512,7 +573,7 @@ public:
 				if (!active())
 					break;
 
-				ir::Net cv = netlist.ReduceBool(eval(*stmt.stopExpr));
+				ir::Net cv = reduce_condition(*stmt.stopExpr);
 
 				ProceduralState body_state = context.state.branch(cv);
 				loop_exit.add_inedge(context.take_state());
@@ -564,6 +625,9 @@ public:
 
 		std::vector<slang::ast::ForeachLoopStatement::LoopDim> reversedDims(
 				stmt.loopDims.rbegin(), stmt.loopDims.rend());
+
+		AttributeGuard guard(netlist);
+		guard.set_source(stmt.sourceRange);
 
 		CFGJoinStaging loop_exit(context, context.state, stmt.sourceRange);
 		{
