@@ -322,7 +322,7 @@ void ProceduralContext::update_variable_state(slang::SourceLocation loc, Variabl
 				break;
 			case Variable::Static: {
 				for (uint64_t i = 0; i < size; i++) {
-					netlist.initial_state[chunk[i]] = rvalue[base + i].as_trit();
+					netlist.initial_state.set(chunk[i], rvalue[base + i].as_trit());
 				}
 				const ast::Symbol &symbol = *chunk.variable.get_symbol();
 				if (netlist.is_inferred_memory(symbol)) {
@@ -381,7 +381,8 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 				break;
 			case Variable::Static:
 				for (uint64_t i = 0; i < size; i++) {
-					subed.append(netlist.initial_state.at(chunk[i], Trit::Sx));
+					const Trit *initial = netlist.initial_state.find(chunk[i]);
+					subed.append(initial ? *initial : Trit::Sx);
 				}
 				break;
 			default: assert_invariant(false && "unreachable");

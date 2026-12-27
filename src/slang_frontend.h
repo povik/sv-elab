@@ -334,7 +334,6 @@ public:
 	bool operator==(const Variable &other) const { return base_ == other.base_; }
 	bool operator<(const Variable &other) const { return base_ < other.base_; }
 
-	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const { h.eat(base_); return h; }
 	std::string text() const;
 
 private:
@@ -361,18 +360,31 @@ struct VariableBit
 
 	bool operator==(const VariableBit &other) const { return label() == other.label(); }
 	bool operator<(const VariableBit &other) const { return label() < other.label(); }
-#if YS_HASHING_VERSION >= 1
-	[[nodiscard]] hashlib::Hasher hash_into(hashlib::Hasher h) const
-	{
-		h.eat(label());
-		return h;
-	}
-#else
-	int hash() const { return hashlib::hash_ops<Label>::hash(label()); }
-#endif
 
 	std::string index_text() const;
 	std::string text() const;
+};
+
+template<> struct hashlib::hash_ops<Variable>
+{
+	static inline bool cmp(const Variable &a, const Variable &b) { return a == b; }
+	[[nodiscard]] static inline hashlib::Hasher hash(const Variable &variable)
+	{
+		hashlib::Hasher h;
+		h.force(variable.base());
+		return h;
+	}
+};
+
+template<> struct hashlib::hash_ops<VariableBit>
+{
+	static inline bool cmp(const VariableBit &a, const VariableBit &b) { return a == b; }
+	[[nodiscard]] static inline hashlib::Hasher hash(const VariableBit &bit)
+	{
+		hashlib::Hasher h;
+		h.force(bit.variable.base() + bit.offset);
+		return h;
+	}
 };
 
 // Creates the variables of a netlist, returning the same variable whenever asked
@@ -1238,17 +1250,17 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	// Cache per-symbol signal
 	hashlib::dict<const ast::Symbol*, ir::Value> wire_cache;
 
-	hashlib::pool<VariableBit> driven_variables;
+	VariableBitSet driven_variables{variables};
 
 	// Driven by a register, including a latch
-	hashlib::pool<VariableBit> register_driven_variables;
+	VariableBitSet register_driven_variables{variables};
 
 	// wor/wand support
 	hashlib::dict<VariableBit, ir::Value> special_net_drivers;
 	std::vector<const ast::NetSymbol *> special_net_symbols;
 
 	// Initial variable state
-	hashlib::dict<VariableBit, Trit> initial_state;
+	VariableBitMap<Trit> initial_state{variables};
 
 
 	// Flag to disable elaboration; we set this when `scopes_remap` is
