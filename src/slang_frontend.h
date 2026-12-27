@@ -1250,17 +1250,17 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	// Cache per-symbol signal
 	hashlib::dict<const ast::Symbol*, ir::Value> wire_cache;
 
-	hashlib::pool<VariableBit> driven_variables;
+	VariableBitSet driven_variables{variables};
 
 	// Driven by a register, including a latch
-	hashlib::pool<VariableBit> register_driven_variables;
+	VariableBitSet register_driven_variables{variables};
 
 	// wor/wand support
 	hashlib::dict<VariableBit, ir::Value> special_net_drivers;
 	std::vector<const ast::NetSymbol *> special_net_symbols;
 
 	// Initial variable state
-	hashlib::dict<VariableBit, Trit> initial_state;
+	VariableBitMap<Trit> initial_state{variables};
 
 
 	// Flag to disable elaboration; we set this when `scopes_remap` is

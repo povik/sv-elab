@@ -555,7 +555,7 @@ VariableBits EvalContext::lhs(const ast::Expression &expr, bool silent)
 void NetlistContext::register_driven(const VariableBits &vbits)
 {
 	for (auto bit : vbits)
-		driven_variables.insert(bit);
+		driven_variables.set(bit, {});
 }
 
 void NetlistContext::register_driven(const ast::Symbol &symbol)
@@ -1790,8 +1790,8 @@ public:
 			// Some path reaches the end without an assignment: capture the
 			// assigned value on paths where an assignment happened, and hold
 			// the old value otherwise.
-			netlist.driven_variables.insert(driven_bit);
-			netlist.register_driven_variables.insert(driven_bit);
+			netlist.driven_variables.set(driven_bit, {});
+			netlist.register_driven_variables.set(driven_bit, {});
 			latched_bits.append(driven_bit);
 		}
 
@@ -2176,8 +2176,8 @@ public:
 			}
 
 			for (auto vbit : driven) {
-				netlist.driven_variables.insert(vbit);
-				netlist.register_driven_variables.insert(vbit);
+				netlist.driven_variables.set(vbit, {});
+				netlist.register_driven_variables.set(vbit, {});
 			}
 		}
 	}
