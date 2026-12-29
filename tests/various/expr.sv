@@ -479,6 +479,36 @@ function automatic [10:0] f24();
 endfunction
 initial $t(f24());
 
+function automatic [11:0] f25();
+    logic [3:0] arr [0:1];
+    logic [3:0] i = 4'd0;
+    arr[0] = 4'h0;
+    arr[1] = 4'h0;
+    arr[i++][i++ +: 2] += 2'd1;
+    f25 = {i, arr[0], arr[1]};
+endfunction
+initial $t(f25());
+
+function automatic [7:0] f26();
+    logic [3:0] arr [0:1][0:1];
+    logic [3:0] i = 4'd0;
+    arr[0][0] = 4'h1;
+    arr[0][1] = 4'h2;
+    arr[1][0] = 4'h3;
+    arr[1][1] = 4'h4;
+    f26 = {arr[i++][i++], i};
+endfunction
+initial $t(f26());
+
+function automatic [5:0] f27();
+    logic [3:0] arr [0:1];
+    logic [3:0] i = 4'd0;
+    arr[0] = 4'h6;
+    arr[1] = 4'h4;
+    f27 = {arr[i++][i++ +: 2], i};
+endfunction
+initial $t(f27());
+
 initial begin
 	$t($onehot({1'b1, 64'b0}));
 	$t($onehot({1'b1, 63'b0, 1'b1}));

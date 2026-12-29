@@ -1557,8 +1557,9 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 	case ast::ExpressionKind::RangeSelect:
 		{
 			const ast::RangeSelectExpression &sel = expr.as<ast::RangeSelectExpression>();
+			ir::Value val = (*this)(sel.value());
 			AddressingResolver addr(*this, sel);
-			ret = addr.shift_down((*this)(sel.value()), sel.type->getBitstreamWidth());
+			ret = addr.shift_down(val, sel.type->getBitstreamWidth());
 		}
 		break;
 	case ast::ExpressionKind::ElementSelect:
@@ -1577,8 +1578,9 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 				break;
 			}
 
+			ir::Value val = (*this)(elemsel.value());
 			AddressingResolver addr(*this, elemsel);
-			ret = addr.mux((*this)(elemsel.value()), elemsel.type->getBitstreamWidth());
+			ret = addr.mux(val, elemsel.type->getBitstreamWidth());
 		}
 		break;
 	case ast::ExpressionKind::Concatenation:

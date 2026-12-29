@@ -76,11 +76,12 @@ std::optional<LValue> LValue::analyze(
 		const ast::RangeSelectExpression &rse = expr.as<ast::RangeSelectExpression>();
 		ast_invariant(
 				expr, rse.value().type->isBitstreamType() && rse.value().type->hasFixedRange());
-		AddressingResolver resolver(context, rse);
 
-		std::optional<LValue> inner = analyze(context, rse.value());
+		std::optional<LValue> inner = analyze(context, rse.value(), silent);
 		if (!inner)
 			return std::nullopt;
+
+		AddressingResolver resolver(context, rse);
 
 		return LValue::rangeSelect(
 				std::move(*inner), std::move(resolver), expr.type->getBitstreamWidth());
