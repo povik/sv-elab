@@ -2782,7 +2782,8 @@ public:
 			VariableBits lvalue = netlist.eval.streaming_lhs(stream_lexpr);
 			ast_invariant(expr, (uint64_t)rvalue.size() >= lvalue.bitwidth());
 
-			netlist.add_continuous_driver(lvalue, rvalue.extract(0, lvalue.bitwidth()));
+			netlist.add_continuous_driver(lvalue,
+					rvalue.extract_end(rvalue.size() - lvalue.bitwidth()));
 			return;
 		}
 
