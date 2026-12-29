@@ -625,8 +625,16 @@ std::unique_ptr<BackendGraphBuilder> BackendGraphBuilder::start_new_graph(
 	return backend2;
 }
 
-void BackendGraphBuilder::finalize()
+void BackendGraphBuilder::finalize(NetlistContext &netlist)
 {
+	int next_port_id = 1;
+	for (auto signal : netlist.collect_port_list()) {
+		RTLIL::Wire *w = signal.raw().as_wire();
+		if (!w || !(w->port_input || w->port_output))
+			continue;
+		w->port_id = next_port_id++;
+	}
+
 	canvas->fixup_ports();
 	canvas->check();
 }

@@ -810,6 +810,8 @@ struct BackendGraphBuilderBase {
 				   const ir::Net set, const ir::Net clear, const ir::Value &d, const ir::Value &q,
 				   bool clk_polarity = true, bool set_polarity = true, bool clear_polarity = true,
 				   bool set_over_clear = true) = 0;
+
+	virtual void finalize(NetlistContext &netlist) = 0;
 };
 
 struct BackendGraphBuilder;
@@ -1034,6 +1036,7 @@ struct NetlistContext : GraphBuilder, public DiagnosticIssuer {
 	const std::optional<TritVector> convert_const(const slang::ConstantValue &constval, slang::SourceLocation loc);
 
 	void prepare_interface_ports();
+	std::vector<ir::Value> collect_port_list() const;
 };
 
 inline bool is_net_const(ir::Net net)

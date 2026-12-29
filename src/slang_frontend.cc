@@ -4088,9 +4088,47 @@ void NetlistContext::prepare_interface_ports()
 	}
 }
 
+std::vector<ir::Value> NetlistContext::collect_port_list() const
+{
+	std::vector<ir::Value> ports;
+	auto add = [&](const ast::Symbol &symbol) {
+		// Members of non-fixed-size interface modports are deliberately not
+		// added as wires by prepare_interface_ports, so a miss is expected.
+		auto it = wire_cache.find(&symbol);
+		if (it == wire_cache.end())
+			return;
+		ports.push_back(it->second);
+	};
+	for (auto *symbol : realm.getPortList()) {
+		switch (symbol->kind) {
+		case ast::SymbolKind::Port: {
+			auto &port = symbol->as<ast::PortSymbol>();
+			if (port.internalSymbol)
+				add(*port.internalSymbol);
+			break;
+		}
+		case ast::SymbolKind::InterfacePort: {
+			auto &port = symbol->as<ast::InterfacePortSymbol>();
+			auto *conn = realm_instance.getPortConnection(port);
+			if (!conn || !conn->getIfaceConn().second)
+				break;
+			visit_interface_elements(conn, [&](const ast::ModportSymbol &modport, std::string &) {
+				modport.visit(ast::makeVisitor([&](auto &, const ast::ModportPortSymbol &port) {
+					add(port);
+				}));
+			});
+			break;
+		}
+		default:
+			break;
+		}
+	}
+	return ports;
+}
+
 NetlistContext::~NetlistContext()
 {
-	backend->finalize();
+	backend->finalize(*this);
 }
 
 std::vector<slang::DiagCode> forbidden_diag_demotions = {

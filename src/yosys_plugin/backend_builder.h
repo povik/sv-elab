@@ -67,7 +67,7 @@ struct BackendGraphBuilder : BackendGraphBuilderBase
 			std::span<ParameterValue> param_values) override;
 
 	std::unique_ptr<BackendGraphBuilder> start_new_graph(std::string_view graph_name);
-	void finalize();
+	void finalize(NetlistContext &netlist) override;
 
 	ir::Memory *add_memory(
 			std::string_view name, uint64_t width, slang::ConstantRange range) override;
