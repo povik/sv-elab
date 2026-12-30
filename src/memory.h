@@ -16,6 +16,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/Expression.h"
 #include "slang/ast/expressions/MiscExpressions.h"
+#include "slang/ast/expressions/OperatorExpressions.h"
 #include "slang/ast/expressions/SelectExpressions.h"
 #include "slang/ast/statements/MiscStatements.h"
 #include "slang/ast/symbols/BlockSymbols.h"
@@ -137,6 +138,23 @@ struct InferredMemoryDetector : public TimingPatternInterpretor,
 		LHSVisitor lhs(*this);
 		assign.left().visit(lhs);
 		assign.right().visit(*this);
+	}
+
+	void handle(const ast::UnaryExpression &expr)
+	{
+		switch (expr.op) {
+		case ast::UnaryOperator::Preincrement:
+		case ast::UnaryOperator::Predecrement:
+		case ast::UnaryOperator::Postincrement:
+		case ast::UnaryOperator::Postdecrement: {
+			LHSVisitor lhs(*this);
+			expr.operand().visit(lhs);
+			return;
+		}
+		default:
+			visitDefault(expr);
+			return;
+		}
 	}
 
 	void handle(const ast::ElementSelectExpression &expr)

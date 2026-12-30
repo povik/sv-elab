@@ -69,3 +69,30 @@ endmodule
 EOF
 memory_collect
 select -assert-none t:$mem_v2
+
+# Blocking increment/decrement and compound assignments disqualify memory inference.
+design -reset
+read_slang <<EOF
+module top(input clk, input [3:0] a, output reg [7:0] q);
+	reg [7:0] x[15:0];
+	always_ff @(posedge clk) begin
+		x[a]++;
+		q <= x[a];
+	end
+endmodule
+EOF
+memory_collect
+select -assert-none t:$mem_v2
+
+design -reset
+read_slang <<EOF
+module top(input clk, input [3:0] a, input [7:0] d, output reg [7:0] q);
+	reg [7:0] x[15:0];
+	always_ff @(posedge clk) begin
+		x[a] += d;
+		q <= x[a];
+	end
+endmodule
+EOF
+memory_collect
+select -assert-none t:$mem_v2
