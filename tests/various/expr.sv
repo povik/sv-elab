@@ -509,6 +509,50 @@ function automatic [5:0] f27();
 endfunction
 initial $t(f27());
 
+function automatic [13:0] f28();
+    logic [3:0] slots [0:1];
+    logic [1:0] i = 2'd0;
+    logic [3:0] prev;
+    slots[0] = 4'h1;
+    slots[1] = 4'h2;
+    prev = slots[i++]++;
+    f28 = {i, prev, slots[0], slots[1]};
+endfunction
+initial $t(f28());
+
+function automatic [13:0] f29();
+    logic [3:0] slots [0:1];
+    logic [1:0] i = 2'd0;
+    logic [3:0] next;
+    slots[0] = 4'h5;
+    slots[1] = 4'h9;
+    next = --slots[++i];
+    f29 = {i, next, slots[0], slots[1]};
+endfunction
+initial $t(f29());
+
+function automatic [13:0] f30();
+    logic [3:0] slots [0:1];
+    logic [1:0] i = 2'd0;
+    logic [3:0] prev;
+    slots[0] = 4'h5;
+    slots[1] = 4'h9;
+    prev = slots[i++]--;
+    f30 = {i, prev, slots[0], slots[1]};
+endfunction
+initial $t(f30());
+
+function automatic [13:0] f31();
+    logic [3:0] slots [0:1];
+    logic [1:0] i = 2'd0;
+    logic [3:0] next;
+    slots[0] = 4'h5;
+    slots[1] = 4'h9;
+    next = ++slots[++i];
+    f31 = {i, next, slots[0], slots[1]};
+endfunction
+initial $t(f31());
+
 initial begin
 	$t($onehot({1'b1, 64'b0}));
 	$t($onehot({1'b1, 63'b0, 1'b1}));

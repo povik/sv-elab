@@ -1432,34 +1432,29 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 	case ast::ExpressionKind::UnaryOp:
 		{
 			const ast::UnaryExpression &unop = expr.as<ast::UnaryExpression>();
-			ir::Value left = (*this)(unop.operand());
-
 			using UnOp = ast::UnaryOperator;
 
-			if (unop.op == UnOp::Postincrement || unop.op == UnOp::Preincrement) {
+			if (unop.op == UnOp::Postincrement || unop.op == UnOp::Preincrement ||
+					unop.op == UnOp::Postdecrement || unop.op == UnOp::Predecrement) {
 				require(expr, procedural != nullptr);
-				ir::Value add1 = netlist.Biop(
-						ast::BinaryOperator::Add, left, {Trit::S0, Trit::S1},
+				auto analyzed = LValue::analyze(*this, unop.operand());
+				if (!analyzed)
+					goto error;
+				ir::Value prev = analyzed->read(*this);
+				auto binop = (unop.op == UnOp::Postincrement || unop.op == UnOp::Preincrement)
+						? ast::BinaryOperator::Add
+						: ast::BinaryOperator::Subtract;
+				ir::Value next = netlist.Biop(
+						binop, prev, {Trit::S0, Trit::S1},
 						unop.operand().type->isSigned(), unop.operand().type->isSigned(),
-						left.size());
-				procedural->do_simple_assign(expr.sourceRange.start(),
-											 lhs(unop.operand()), add1, true);
-				ret = (unop.op == UnOp::Preincrement) ? add1 : left;
+						prev.size());
+				procedural->assign_to_lvalue(expr, *analyzed, next, true);
+				ret = (unop.op == UnOp::Preincrement || unop.op == UnOp::Predecrement)
+						? next : prev;
 				break;
 			}
 
-			if (unop.op == UnOp::Postdecrement || unop.op == UnOp::Predecrement) {
-				require(expr, procedural != nullptr);
-				ir::Value sub1 = netlist.Biop(
-						ast::BinaryOperator::Subtract, left, {Trit::S0, Trit::S1},
-						unop.operand().type->isSigned(), unop.operand().type->isSigned(),
-						left.size());
-				procedural->do_simple_assign(expr.sourceRange.start(),
-											 lhs(unop.operand()), sub1, true);
-				ret = (unop.op == UnOp::Predecrement) ? sub1 : left;
-				break;
-			}
-
+			ir::Value left = (*this)(unop.operand());
 			ret = netlist.Unop(unop.op, left, unop.operand().type->isSigned(),
 							   expr.type->getBitstreamWidth());
 		}
