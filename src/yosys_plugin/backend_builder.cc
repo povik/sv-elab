@@ -620,21 +620,20 @@ ir::Value BackendGraphBuilder::add_placeholder_signal(
 std::unique_ptr<BackendGraphBuilder> BackendGraphBuilder::start_new_graph(
 		std::string_view graph_name)
 {
-	auto backend2 = std::make_unique<BackendGraphBuilder>();
-	backend2->source_mgr = source_mgr;
-	backend2->canvas = canvas->design->addModule(RTLIL::escape_id(std::string(graph_name)));
+	auto backend2 = std::make_unique<BackendGraphBuilder>(
+			canvas->design->addModule(RTLIL::escape_id(std::string(graph_name))), source_mgr);
 	return backend2;
 }
 
 void BackendGraphBuilder::finalize()
 {
-	if (canvas) {
-		canvas->fixup_ports();
-		canvas->check();
-	}
+	canvas->fixup_ports();
+	canvas->check();
 }
 
-BackendGraphBuilder::BackendGraphBuilder()
+BackendGraphBuilder::BackendGraphBuilder(
+		RTLIL::Module *canvas_, const slang::SourceManager *source_mgr_)
+	: source_mgr(source_mgr_), canvas(canvas_)
 {}
 
 BackendGraphBuilder::~BackendGraphBuilder()

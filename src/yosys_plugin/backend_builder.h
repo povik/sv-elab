@@ -14,7 +14,8 @@ class BackendMemory;
 
 struct BackendGraphBuilder : BackendGraphBuilderBase
 {
-	BackendGraphBuilder();
+	BackendGraphBuilder() = delete;
+	BackendGraphBuilder(RTLIL::Module *canvas_, const slang::SourceManager *source_mgr_);
 	~BackendGraphBuilder();
 
 	const slang::SourceManager *source_mgr;
