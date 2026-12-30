@@ -156,6 +156,7 @@ DiagCode NoteSynchronousBranchAssign(DiagSubsystem::Netlist, 1103);
 DiagCode DualEdgeSetResetUnsupported(DiagSubsystem::Netlist, 1104);
 DiagCode NoteModuleNotDissolvedBecauseAttribute(DiagSubsystem::Netlist, 1105);
 DiagCode SrcAttributeNotString(DiagSubsystem::Netlist, 1106);
+DiagCode AssignmentPatternWidthMismatch(DiagSubsystem::Netlist, 1107);
 
 DiagGroup unsynthesizable("unsynthesizable",
 		{IffUnsupported, GenericTimingUnsyn, BothEdgesUnsupported, ExpectingIfElseAload,
@@ -230,6 +231,10 @@ void setup_messages(slang::DiagnosticEngine &engine)
 
 	engine.setMessage(UnsupportedLhs, "unsupported assignment target expression");
 	engine.setSeverity(UnsupportedLhs, DiagnosticSeverity::Error);
+
+	engine.setMessage(AssignmentPatternWidthMismatch,
+			"assignment pattern element width ({}) does not match the expected width ({})");
+	engine.setSeverity(AssignmentPatternWidthMismatch, DiagnosticSeverity::Error);
 
 	engine.setMessage(ArgumentTypeUnsupported, "unsupported argument type: {}");
 	engine.setSeverity(ArgumentTypeUnsupported, DiagnosticSeverity::Error);

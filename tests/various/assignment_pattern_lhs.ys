@@ -18,8 +18,8 @@ endmodule
 module inner (
   input bar_t a_i[2]
 );
-  logic [1:0] a1, b1, c1, a2, b2, c2;
-  logic [1:0] ga1, gb1, gc1, ga2, gb2, gc2;
+  logic a1, b1, c1, a2, b2, c2;
+  logic ga1, gb1, gc1, ga2, gb2, gc2;
   feedthrough f(a_i,
     '{'{'{a1, b1}, c1}, '{'{a2, b2}, c2}});
   always_comb
@@ -52,8 +52,8 @@ typedef struct packed {
 module inner (
   input bar_t a_i[2]
 );
-  logic [1:0] a1, b1, c1, a2, b2, c2;
-  logic [1:0] ga1, gb1, gc1, ga2, gb2, gc2;
+  logic a1, b1, c1, a2, b2, c2;
+  logic ga1, gb1, gc1, ga2, gb2, gc2;
   assign '{'{'{a1, b1}, c1}, '{'{a2, b2}, c2}} = a_i;
   always_comb
     '{'{'{ga1, gb1}, gc1}, '{'{ga2, gb2}, gc2}} = a_i;
@@ -76,10 +76,105 @@ sat -show-all -verify -enable_undef -prove-asserts
 # flagged as occurring "after previous blocking assignment".
 design -reset
 read_slang <<EOF
-module top(input logic clk, input logic [1:0] v, output logic [1:0] a, output logic [1:0] b);
+module top(input logic clk, input logic [1:0] v, output logic a, output logic b);
   always_ff @(posedge clk) begin
     '{a, b} <= v;
     a <= a;
+  end
+endmodule
+EOF
+
+# Assignment pattern elements whose width differs from the corresponding
+# right hand side element type are rejected.
+design -reset
+test_slangdiag -expect "assignment pattern element width (4) does not match the expected width (1)"
+read_slang <<EOF
+typedef struct packed {
+  logic a;
+  logic b;
+} s_t;
+
+module top(input s_t v, output logic [7:0] y);
+  logic [3:0] a, b;
+  always_comb begin
+    a = 4'h1;
+    b = 4'h2;
+    '{a, b} += v;
+    y = {a, b};
+  end
+endmodule
+EOF
+
+# Width-changing element conversions are rejected even if the total width
+# happens to match.
+design -reset
+test_slangdiag -expect "assignment pattern element width (2) does not match the expected width (1)"
+read_slang <<EOF
+typedef struct packed {
+  logic a;
+  logic [2:0] b;
+} s_t;
+
+module top(input s_t v, output logic [3:0] y);
+  logic [1:0] x, z;
+  always_comb begin
+    x = 2'h1;
+    z = 2'h2;
+    '{x, z} = v;
+    y = {x, z};
+  end
+endmodule
+EOF
+
+# Explicit check of the assignment pattern width mismatch diagnostic on a
+# single-element pattern.
+design -reset
+test_slangdiag -expect "assignment pattern element width (3) does not match the expected width (4)"
+read_slang <<EOF
+typedef struct packed {
+  logic [3:0] a;
+} one_t;
+
+module top(input one_t v, output logic [2:0] y);
+  logic [2:0] x;
+  always_comb begin
+    x = 3'h1;
+    '{x} = v;
+    y = x;
+  end
+endmodule
+EOF
+
+# Non-bitstream pattern elements (e.g. streaming concatenations or real fields)
+# are rejected as unsupported assignment targets
+design -reset
+test_slangdiag -expect "unsupported assignment target expression"
+read_slang <<EOF
+module top(input logic [7:0] v [0:1], output logic [7:0] y);
+  logic [3:0] a, b, c, d;
+  always_comb begin
+    '{{>>{a, b}}, {>>{c, d}}} = v;
+    y = {a, b};
+  end
+endmodule
+EOF
+
+design -reset
+test_slangdiag -expect "unsupported assignment target expression"
+read_slang <<EOF
+typedef struct {
+  real r;
+  logic [3:0] b;
+} s_t;
+
+module top(input logic [3:0] x, output logic [67:0] y);
+  s_t v;
+  always_comb begin
+    logic [63:0] a;
+    logic [3:0] b;
+    v.b = x;
+    '{a, b} = v;
+    y = {a, b};
   end
 endmodule
 EOF

@@ -6,6 +6,7 @@
 //
 #include "slang/ast/Expression.h"
 #include "slang/ast/Symbol.h"
+#include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/ConversionExpression.h"
 #include "slang/ast/expressions/MiscExpressions.h"
 #include "slang/ast/expressions/OperatorExpressions.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 
+#include "backend_builder.h"
 #include "diag.h"
 #include "slang_frontend.h"
 #include "variables.h"
@@ -122,6 +124,47 @@ std::optional<LValue> LValue::analyze(
 		}
 		return LValue::concatenation(std::move(elements));
 	}
+	case ast::ExpressionKind::SimpleAssignmentPattern: {
+		std::vector<LValue> elements;
+		auto &pattern = expr.as<ast::SimpleAssignmentPatternExpression>();
+		for (auto elem : pattern.elements()) {
+			ast_invariant(*elem, elem->kind == ast::ExpressionKind::Assignment);
+			auto &inner_assign = elem->as<ast::AssignmentExpression>();
+
+			// The synthetic element assignment carries the pattern element
+			// type as the EmptyArgument on its right hand side, possibly
+			// wrapped in implicit conversions to the lvalue's type.
+			const ast::Expression *rhs = &inner_assign.right();
+			while (rhs->kind == ast::ExpressionKind::Conversion)
+				rhs = &rhs->as<ast::ConversionExpression>().operand();
+			ast_invariant(*rhs, rhs->kind == ast::ExpressionKind::EmptyArgument);
+
+			const ast::Type *lhs_type = inner_assign.left().type;
+			const ast::Type *rhs_type = rhs->type;
+			if (!lhs_type->isBitstreamType() || !rhs_type->isBitstreamType()) {
+				if (!silent)
+					context.netlist.add_diag(diag::UnsupportedLhs, inner_assign.left().sourceRange);
+				return std::nullopt;
+			}
+
+			uint64_t lhs_width = lhs_type->getBitstreamWidth();
+			uint64_t rhs_width = rhs_type->getBitstreamWidth();
+			if (lhs_width != rhs_width) {
+				if (!silent) {
+					auto &d = context.netlist.add_diag(
+							diag::AssignmentPatternWidthMismatch, inner_assign.left().sourceRange);
+					d << lhs_width << rhs_width;
+				}
+				return std::nullopt;
+			}
+
+			auto element_lv = analyze(context, inner_assign.left(), silent);
+			if (!element_lv)
+				return std::nullopt;
+			elements.push_back(std::move(*element_lv));
+		}
+		return LValue::concatenation(std::move(elements));
+	}
 	case ast::ExpressionKind::MemberAccess: {
 		const auto &acc = expr.as<ast::MemberAccessExpression>();
 
@@ -199,6 +242,45 @@ LValue LValue::memoryWrite(Variable variable, ir::Value address, uint64_t bitsiz
 bool LValue::is_static()
 {
 	return static_;
+}
+
+ir::Value LValue::read(EvalContext &eval) const
+{
+	if (auto variable = std::get_if<Variable>(&descriptor)) {
+		VariableBits bits(*variable);
+		if (eval.procedural && (!eval.in_sva_expression || variable->kind != Variable::Static))
+			return eval.procedural->substitute_rvalue(bits);
+		return eval.netlist.convert_static(bits);
+	} else if (auto concat = std::get_if<Concatenation>(&descriptor)) {
+		auto &els = concat->elements;
+		std::vector<ir::Value> parts;
+		parts.reserve(els.size());
+		for (auto &el : els)
+			parts.push_back(el.read(eval));
+		ir::Value ret;
+		for (auto it = parts.rbegin(); it != parts.rend(); it++)
+			ret.append(*it);
+		return ret;
+	} else if (auto range_sel = std::get_if<RangeSelect>(&descriptor)) {
+		ir::Value inner = range_sel->inner->read(eval);
+		if ((uint64_t)range_sel->resolver->stride == bitsize)
+			return range_sel->resolver->mux(inner, bitsize);
+		return range_sel->resolver->shift_down(inner, bitsize);
+	} else if (auto member_acc = std::get_if<MemberAccess>(&descriptor)) {
+		ir::Value inner = member_acc->inner->read(eval);
+		return inner.extract(member_acc->base_offset, bitsize);
+#ifndef SLANG_NO_YOSYS
+	} else if (auto mem_write = std::get_if<MemoryWrite>(&descriptor)) {
+		auto memory_it = eval.netlist.emitted_mems.find(mem_write->target.get_symbol());
+		assert_invariant(memory_it != eval.netlist.emitted_mems.end());
+		ir::Memory *memory = memory_it->second;
+		ir::Value ret = eval.netlist.add_placeholder_signal(bitsize);
+		eval.netlist.backend->add_read_port(memory, mem_write->address, ret);
+		return ret;
+#endif
+	} else {
+		assert_invariant(false && "unreachable");
+	}
 }
 
 VariableBits LValue::evaluate_vbits()

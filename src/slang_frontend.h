@@ -457,7 +457,10 @@ struct EvalContext {
 	ProceduralContext *procedural;
 
 	ast::EvalContext const_;
-	const ast::Expression *lvalue = nullptr;
+
+	// Reference stored for the benefit of LValueReference node resolution.
+	// These are nodes generated for compound assignments (+=, -=, ^=, etc.)
+	const LValue *lvalue_reference = nullptr;
 
 	// Scope nest level tracking to isolate automatic variables of reentrant
 	// scopes (i.e. functions)
@@ -626,6 +629,8 @@ public:
 	ir::Value substitute_rvalue(VariableBits bits);
 	void assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue);
 	void assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue, bool blocking);
+	void assign_to_lvalue(const ast::AssignmentExpression &assign, LValue &lvalue,
+			ir::Value rvalue, bool blocking);
 
 public:
 	struct EscapeFrame {
@@ -1197,6 +1202,10 @@ public:
 
 	bool is_static();
 	bool is_contiguous_slice();
+
+	// Read the current value from the analyzed lvalue without re-evaluating
+	// its address expressions.
+	ir::Value read(EvalContext &eval) const;
 
 	// Only available if is_static() true
 	VariableBits evaluate_vbits();

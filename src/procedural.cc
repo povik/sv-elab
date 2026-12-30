@@ -443,6 +443,13 @@ void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
 	}
 }
 
+void ProceduralContext::assign_to_lvalue(
+		const ast::AssignmentExpression &assign, LValue &lvalue, ir::Value rvalue, bool blocking)
+{
+	assign_to_lvalue_with_masking(
+			assign, *this, lvalue, rvalue, ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
+}
+
 void ProceduralContext::assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue)
 {
 	assign_rvalue(assign, std::move(rvalue), !assign.isNonBlocking());
@@ -463,38 +470,10 @@ void ProceduralContext::assign_rvalue(
 		do_simple_assign(assign.sourceRange.start(), lvalue,
 				rvalue.extract_end(rvalue.size() - lvalue.bitwidth()), blocking);
 		return;
-	} else if (raw_lexpr->kind == ast::ExpressionKind::SimpleAssignmentPattern) {
-		// break down into individual assignments
-		auto &pattern_lexpr = raw_lexpr->as<ast::SimpleAssignmentPatternExpression>();
-
-		int nbits_remaining = rvalue.size();
-		for (auto el : pattern_lexpr.elements()) {
-			assert_invariant(el->kind == ast::ExpressionKind::Assignment);
-			auto &inner_assign = el->as<ast::AssignmentExpression>();
-
-			const ast::Expression *rsymbol = &inner_assign.right();
-			while (rsymbol->kind == ast::ExpressionKind::Conversion)
-				rsymbol = &rsymbol->as<ast::ConversionExpression>().operand();
-			assert_invariant(rsymbol->kind == ast::ExpressionKind::EmptyArgument);
-			assert_invariant(rsymbol->type->isBitstreamType());
-			int relem_width = rsymbol->type->getBitstreamWidth();
-
-			assert_invariant(nbits_remaining >= relem_width);
-			ir::Value relem = rvalue.extract(nbits_remaining - relem_width, relem_width);
-			nbits_remaining -= relem_width;
-
-			assign_rvalue(inner_assign, eval.apply_nested_conversion(inner_assign.right(), relem),
-					blocking);
-		}
-
-		assert_invariant(nbits_remaining == 0);
-		return;
 	}
 	auto analyzed_lvalue = LValue::analyze(this->eval, *raw_lexpr, false);
-	if (analyzed_lvalue) {
-		assign_to_lvalue_with_masking(assign, *this, *analyzed_lvalue, rvalue,
-				ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
-	}
+	if (analyzed_lvalue)
+		assign_to_lvalue(assign, *analyzed_lvalue, rvalue, blocking);
 }
 
 Variable ProceduralContext::get_disable_flag()

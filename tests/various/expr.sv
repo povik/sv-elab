@@ -372,6 +372,113 @@ function automatic [15:0] f15();
 endfunction
 initial $t(f15());
 
+function automatic [7:0] f16();
+    logic [3:0] a = 4'h1;
+    logic [3:0] b = 4'h2;
+    logic [3:0] c = 4'h3;
+    a += (b += c);
+    f16 = {a, b};
+endfunction
+initial $t(f16());
+
+function automatic [13:0] f17();
+    logic [3:0] slots [0:1];
+    logic [1:0] i = 2'd0;
+    logic [3:0] j = 4'h0;
+    slots[0] = 4'h1;
+    slots[1] = 4'h2;
+    slots[i++] += (j += 4'h3);
+    f17 = {i, j, slots[0], slots[1]};
+endfunction
+initial $t(f17());
+
+typedef struct packed {
+    logic [1:0] x;
+    logic [1:0] y;
+} inner2_t;
+
+typedef struct packed {
+    inner2_t inner;
+    logic [1:0] z;
+} outer6_t;
+
+typedef struct packed {
+    logic [7:0] x;
+    logic [7:0] y;
+} pair8_t;
+
+typedef struct packed {
+    logic signed [3:0] s;
+    logic [3:0] u;
+} mixed4_t;
+
+function automatic [2:0] f18();
+    logic a = 1'b1;
+    logic b = 1'b0;
+    logic c = 1'b0;
+    logic [2:0] x = 3'b011;
+    '{a, b, c} += x;
+    f18 = {a, b, c};
+endfunction
+initial $t(f18());
+
+function automatic [5:0] f19();
+    logic [1:0] a = 2'h1;
+    logic [1:0] b = 2'h2;
+    logic [1:0] c = 2'h3;
+    outer6_t v = outer6_t'(6'h01);
+    '{'{a, b}, c} += v;
+    f19 = {a, b, c};
+endfunction
+initial $t(f19());
+
+function automatic [17:0] f20();
+    logic [7:0] slots [0:1];
+    logic [1:0] i = 2'd0;
+    pair8_t v = pair8_t'(8'h03);
+    slots[0] = 8'h11;
+    slots[1] = 8'h22;
+    '{slots[i++], slots[1]} += v;
+    f20 = {i, slots[0], slots[1]};
+endfunction
+initial $t(f20());
+
+function automatic [7:0] f21();
+    logic [3:0] a = 4'h5;
+    logic [3:0] b = 4'h3;
+    mixed4_t v = mixed4_t'(8'h07);
+    '{a, b} += v;
+    f21 = {a, b};
+endfunction
+initial $t(f21());
+
+function automatic [7:0] f22();
+    mixed4_t v = mixed4_t'(8'h12);
+    logic [3:0] x = 4'h3;
+    v.s += x;
+    v.u ^= x;
+    f22 = v;
+endfunction
+initial $t(f22());
+
+function automatic [10:0] f23();
+    logic [7:0] v = 8'h96;
+    logic [2:0] i = 3'd2;
+    logic [3:0] x = 4'h3;
+    v[i +: 4] += x;
+    f23 = {i, v};
+endfunction
+initial $t(f23());
+
+function automatic [10:0] f24();
+    logic [7:0] v = 8'h96;
+    logic [2:0] i = 3'd2;
+    logic x = 1'b1;
+    v[i +: 1] ^= x;
+    f24 = {i, v};
+endfunction
+initial $t(f24());
+
 initial begin
 	$t($onehot({1'b1, 64'b0}));
 	$t($onehot({1'b1, 63'b0, 1'b1}));

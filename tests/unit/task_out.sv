@@ -18,3 +18,16 @@ module top(input logic [1:0] a, input logic sel);
 		end
 	end
 endmodule
+
+module top_output_pattern(input logic [1:0] x, output logic [1:0] y);
+	task t(input logic [1:0] i, output logic [1:0] o);
+		o = i + 2'd1;
+	endtask
+
+	logic a, b;
+	always_comb begin
+		t(x, '{a, b});
+		y = {a, b};
+		assert(y === (x + 2'd1));
+	end
+endmodule

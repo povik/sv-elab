@@ -1344,17 +1344,24 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 			if (assign.timingControl && !netlist.settings.ignore_timing.value_or(false))
 				netlist.add_diag(diag::GenericTimingUnsyn, assign.timingControl->sourceRange);
 
-			const ast::Expression *lvalue_save = lvalue;
-			lvalue = &assign.left();
-			procedural->assign_rvalue(assign, ret = (*this)(assign.right()));
+			if (assign.left().kind == ast::ExpressionKind::Streaming) {
+				procedural->assign_rvalue(assign, (*this)(assign.right()));
 
-			// TODO: this is a fixup for a specific scenario, we need to
-			// check if there isn't some other general handling of return
-			// values we should be doing
-			if (assign.left().kind == ast::ExpressionKind::Streaming)
+				// Streaming assignments evaluate to void
 				ret = ir::Value();
+				break;
+			}
 
-			lvalue = lvalue_save;
+			auto analyzed = LValue::analyze(*this, assign.left());
+			if (!analyzed)
+				goto error;
+
+			const LValue *lvalue_reference_save = lvalue_reference;
+			lvalue_reference = &*analyzed;
+			ret = (*this)(assign.right());
+			lvalue_reference = lvalue_reference_save;
+
+			procedural->assign_to_lvalue(assign, *analyzed, ret, !assign.isNonBlocking());
 			break;
 		}
 	case ast::ExpressionKind::Inside:
@@ -1724,8 +1731,8 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
 		}
 		break;
 	case ast::ExpressionKind::LValueReference:
-		ast_invariant(expr, lvalue != nullptr);
-		ret = (*this)(*lvalue);
+		ast_invariant(expr, lvalue_reference != nullptr);
+		ret = lvalue_reference->read(*this);
 		break;
 	default:
 		netlist.add_diag(diag::LangFeatureUnsupported, expr.sourceRange);

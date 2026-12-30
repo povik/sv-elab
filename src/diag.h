@@ -35,6 +35,8 @@ extern slang::DiagCode NonconstWildcardEq;
 extern slang::DiagCode AssertionUnsupported;
 extern slang::DiagCode LangFeatureUnsupported;
 extern slang::DiagCode UnsupportedLhs;
+// to be retired once we get slang 12.3 with -Wlhs-pattern-width
+extern slang::DiagCode AssignmentPatternWidthMismatch;
 extern slang::DiagCode ArgumentTypeUnsupported;
 extern slang::DiagCode MultiportUnsupported;
 extern slang::DiagCode UnsupportedBlackboxConnection;
