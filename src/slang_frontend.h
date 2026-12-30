@@ -629,7 +629,7 @@ public:
 	ir::Value substitute_rvalue(VariableBits bits);
 	void assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue);
 	void assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue, bool blocking);
-	void assign_to_lvalue(const ast::AssignmentExpression &assign, LValue &lvalue,
+	void assign_to_lvalue(const ast::Expression &expr, LValue &lvalue,
 			ir::Value rvalue, bool blocking);
 
 public:
@@ -1184,7 +1184,7 @@ private:
 };
 
 // procedural.cc
-void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
+void assign_to_lvalue_with_masking(const ast::Expression &expr,
 								   ProceduralContext &context, LValue &lvalue,
 								   ir::Value rvalue, ir::Value mask, bool blocking);
 
@@ -1241,7 +1241,7 @@ private:
 	LValue(decltype(descriptor) descriptor, uint64_t bitsize, bool static_, bool contiguous_slice_)
 		: descriptor(std::move(descriptor)), bitsize(bitsize), static_(static_), contiguous_slice_(contiguous_slice_) {}
 
-	friend void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
+	friend void assign_to_lvalue_with_masking(const ast::Expression &expr,
 								   ProceduralContext &context, LValue &lvalue,
 								   ir::Value rvalue, ir::Value mask, bool blocking);
 };

@@ -369,12 +369,12 @@ ir::Value ProceduralContext::substitute_rvalue(VariableBits bits)
 	return subed;
 }
 
-void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
-		ProceduralContext &context, LValue &lvalue, ir::Value rvalue, ir::Value mask, bool blocking)
+void assign_to_lvalue_with_masking(const ast::Expression &expr, ProceduralContext &context,
+		LValue &lvalue, ir::Value rvalue, ir::Value mask, bool blocking)
 {
 	if (lvalue.is_static()) {
 		context.update_variable_state(
-				assign.sourceRange.start(), lvalue.evaluate_vbits(), rvalue, mask, blocking);
+				expr.sourceRange.start(), lvalue.evaluate_vbits(), rvalue, mask, blocking);
 		return;
 	}
 
@@ -382,14 +382,14 @@ void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
 		uint64_t base = lvalue.bitsize;
 		for (auto &el : concat->elements) {
 			base -= el.bitsize;
-			assign_to_lvalue_with_masking(assign, context, el, rvalue.extract(base, el.bitsize),
+			assign_to_lvalue_with_masking(expr, context, el, rvalue.extract(base, el.bitsize),
 					mask.extract(base, el.bitsize), blocking);
 		}
 		assert_invariant(base == 0);
 	} else if (auto range_sel = std::get_if<LValue::RangeSelect>(&lvalue.descriptor)) {
 		if ((uint64_t)range_sel->resolver->stride == lvalue.bitsize) {
 			// Effectively an element select
-			assign_to_lvalue_with_masking(assign, context, *range_sel->inner,
+			assign_to_lvalue_with_masking(expr, context, *range_sel->inner,
 					rvalue.repeat(range_sel->resolver->range.width()),
 					range_sel->resolver->demux(mask, range_sel->inner->bitsize), blocking);
 		} else {
@@ -399,12 +399,12 @@ void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
 			ir::Value shifted_mask =
 					range_sel->resolver->shift_up(mask, false, range_sel->inner->bitsize);
 			assign_to_lvalue_with_masking(
-					assign, context, *range_sel->inner, shifted_rvalue, shifted_mask, blocking);
+					expr, context, *range_sel->inner, shifted_rvalue, shifted_mask, blocking);
 		}
 	} else if (auto member_acc = std::get_if<LValue::MemberAccess>(&lvalue.descriptor)) {
 		uint64_t parent_width = member_acc->inner->bitsize;
 		uint64_t pad = parent_width - lvalue.bitsize - member_acc->base_offset;
-		assign_to_lvalue_with_masking(assign, context, *member_acc->inner,
+		assign_to_lvalue_with_masking(expr, context, *member_acc->inner,
 				{ir::Net(Trit::Sx).repeat(pad), rvalue,
 						ir::Net(Trit::Sx).repeat(member_acc->base_offset)},
 				{ir::Net(Trit::S0).repeat(pad), mask,
@@ -427,13 +427,13 @@ void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
 			port = netlist.backend->add_write_port(memory, context.preceding_memwr, false, false,
 					Trit::Sx, enable, mem_write->address, rvalue);
 		} else if (timing.kind == ProcessTiming::EdgeTriggered) {
-			require(assign, timing.triggers.size() == 1);
+			require(expr, timing.triggers.size() == 1);
 			auto &trigger = timing.triggers[0];
 			port = netlist.backend->add_write_port(memory, context.preceding_memwr, true,
 					trigger.edge_polarity, trigger.signal, enable, mem_write->address, rvalue);
 
 		} else {
-			ast_unreachable(assign);
+			ast_unreachable(expr);
 		}
 
 		context.preceding_memwr.push_back(port);
@@ -444,10 +444,10 @@ void assign_to_lvalue_with_masking(const ast::AssignmentExpression &assign,
 }
 
 void ProceduralContext::assign_to_lvalue(
-		const ast::AssignmentExpression &assign, LValue &lvalue, ir::Value rvalue, bool blocking)
+		const ast::Expression &expr, LValue &lvalue, ir::Value rvalue, bool blocking)
 {
 	assign_to_lvalue_with_masking(
-			assign, *this, lvalue, rvalue, ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
+			expr, *this, lvalue, rvalue, ir::Net(Trit::S1).repeat(rvalue.size()), blocking);
 }
 
 void ProceduralContext::assign_rvalue(const ast::AssignmentExpression &assign, ir::Value rvalue)
