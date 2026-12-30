@@ -831,18 +831,15 @@ public:
 		}
 
 		ir::Value dispatch = eval(stmt.expr);
-		SwitchHelper b(context,
-				stmt.condition == ast::CaseStatementCondition::Inside ? ir::Net(Trit::S1)
-																	  : dispatch,
-				&stmt, stmt.expr.sourceRange);
 
-		bool full_case = false, parallel_case = false;
-		switch (stmt.check) {
-		case ast::UniquePriorityCheck::Priority: full_case = true; break;
-		case ast::UniquePriorityCheck::Unique:   full_case = parallel_case = true; break;
-		case ast::UniquePriorityCheck::Unique0:  parallel_case = true; break;
-		case ast::UniquePriorityCheck::None:     break;
-		}
+		struct PreparedItem
+		{
+			std::vector<ValuePattern> compares;
+			const ast::Statement *stmt;
+			slang::SourceRange compare_range;
+		};
+		std::vector<PreparedItem> prepared_items;
+		prepared_items.reserve(stmt.items.size());
 
 		for (auto item : stmt.items) {
 			std::vector<ValuePattern> compares;
@@ -880,7 +877,26 @@ public:
 			require(stmt, !compares.empty());
 			slang::SourceRange compare_range(item.expressions.front()->sourceRange.start(),
 					item.expressions.back()->sourceRange.end());
-			b.branch(compares, [&]() { item.stmt->visit(*this); }, item.stmt, compare_range);
+			prepared_items.push_back({std::move(compares), item.stmt, compare_range});
+		}
+
+		SwitchHelper b(context,
+				stmt.condition == ast::CaseStatementCondition::Inside ? ir::Net(Trit::S1)
+																	  : dispatch,
+				&stmt, stmt.expr.sourceRange);
+
+		bool full_case = false, parallel_case = false;
+		switch (stmt.check) {
+		case ast::UniquePriorityCheck::Priority: full_case = true; break;
+		case ast::UniquePriorityCheck::Unique:   full_case = parallel_case = true; break;
+		case ast::UniquePriorityCheck::Unique0:  parallel_case = true; break;
+		case ast::UniquePriorityCheck::None:     break;
+		}
+
+		for (auto &item : prepared_items) {
+			b.branch(
+					item.compares, [&]() { item.stmt->visit(*this); }, item.stmt,
+					item.compare_range);
 		}
 
 		if (stmt.defaultCase) {

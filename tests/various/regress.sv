@@ -416,3 +416,17 @@ module r35(output bit a, output logic b);
 	assign a = r35_cls#(bit)::func(0);
 	assign b = r35_cls#(logic)::func(0);
 endmodule
+
+// issue 450 crash when a case item label calls a function containing if/case
+module top(input w, output logic y);
+  function automatic logic f(input logic p);
+    if (p) f = 1'b0;
+    else   f = 1'b1;
+  endfunction
+  always_comb begin
+    y = 1'b0;
+    case (1'b1)
+      f(w): y = 1'b1;
+    endcase
+  end
+endmodule
